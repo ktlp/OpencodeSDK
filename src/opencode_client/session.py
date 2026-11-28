@@ -201,9 +201,27 @@ class Session:
             return None
 
     async def _after_success(self, until: Until) -> bool | None:
-        """Hook after a successful finish: True = done, False = done but incomplete,
-        None = another round was started (keep waiting)."""
-        return True
+        """After a successful finish: True = done, False = done but incomplete (auto-continue
+        exhausted), None = an auto-continue round was sent (keep waiting)."""
+        ac = self.auto_continue
+        if ac is None or until != "tree":
+            return True
+        try:
+            done = ac.condition(self)
+            if inspect.isawaitable(done):
+                done = await done
+        except Exception as e:
+            self.log.write("auto_continue.error", error=repr(e))
+            raise
+        if done:
+            return True
+        if self._attempts >= ac.max_attempts:
+            return False
+        self._attempts += 1
+        self.log.write("auto_continue", attempt=self._attempts, message=ac.message)
+        self._reset_run()
+        await self._send(ac.message, wake=True)
+        return None
 
     # ---- API ----------------------------------------------------------
     async def messages(self) -> list[dict]:
