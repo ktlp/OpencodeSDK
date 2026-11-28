@@ -5,6 +5,7 @@ import asyncio
 import os
 import secrets
 import socket
+import weakref
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
@@ -47,6 +48,9 @@ class OpencodeServer:
         self.proc = proc
         self.password = password
         self._server_log: IO[bytes] | None = None
+        self._sessions: "weakref.WeakSet[Session]" = weakref.WeakSet()
+        self._watcher: asyncio.Task | None = None
+        self._closing = False
 
     @classmethod
     async def start(
@@ -87,7 +91,21 @@ class OpencodeServer:
         except BaseException:
             await server.close()
             raise
+        server._watcher = asyncio.create_task(server._watch_process())
         return server
+
+    async def _watch_process(self) -> None:
+        """If `opencode serve` dies, fail everything waiting instead of hanging."""
+        code = await self.proc.wait()
+        if not self._closing:
+            from .session import ServerExitedError
+
+            await self._fail_sessions(ServerExitedError(
+                f"opencode serve exited with code {code} (see {self.log_dir / 'opencode-server.log'})"))
+
+    async def _fail_sessions(self, exc: BaseException) -> None:
+        for session in list(self._sessions):
+            await session._fail(exc)
 
     @classmethod
     async def connect(
@@ -155,6 +173,11 @@ class OpencodeServer:
             await asyncio.sleep(0.2)
 
     async def close(self) -> None:
+        self._closing = True
+        for session in list(self._sessions):
+            session.close()
+        if self._watcher is not None:
+            self._watcher.cancel()
         await self.bus.stop()
         await self.http.aclose()
         if self.proc is not None and self.proc.returncode is None:

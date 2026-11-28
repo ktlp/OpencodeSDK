@@ -2,7 +2,7 @@
 from .autocontinue import AutoContinue, FileExists
 from .model import ModelRef
 from .server import OpencodeServer
-from .session import Session, SessionBusyError
+from .session import ServerExitedError, Session, SessionBusyError, SessionClosedError
 from .turn import RunError, Turn
 
-__all__ = ["OpencodeServer", "Session", "Turn", "RunError", "SessionBusyError", "ModelRef", "AutoContinue", "FileExists"]
+__all__ = ["OpencodeServer", "Session", "Turn", "RunError", "SessionBusyError", "SessionClosedError", "ServerExitedError", "ModelRef", "AutoContinue", "FileExists"]

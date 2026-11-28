@@ -26,6 +26,14 @@ class SessionBusyError(Exception):
     pass
 
 
+class SessionClosedError(Exception):
+    """The session was closed while something was waiting on it."""
+
+
+class ServerExitedError(RuntimeError):
+    """The opencode server process exited while something was waiting on it."""
+
+
 def new_message_id() -> str:
     return "msg_" + secrets.token_hex(12)
 
@@ -53,10 +61,15 @@ class Session:
         self._outcome: str | None = None  # "failed" | "interrupted" for the current run
         self._run_error: dict | None = None
         self._attempts = 0  # auto-continue rounds since the last user prompt()
-        self._inflight: set[str] = set()  # message ids being sent (survive a resync)
+        self._inflight: dict[str, bool] = {}  # message id -> wake, while being sent (survive a resync)
         self._injected: set[str] = set()  # injected ids not yet delivered
         self._compaction: asyncio.Future | None = None
         self._tasks: set[asyncio.Task] = set()
+        self._answering: set[str] = set()  # permission request ids already being answered
+        self._buffer: list[dict] | None = None  # events held back while a resync snapshot is taken
+        self._resync_lock = asyncio.Lock()
+        self._fatal: BaseException | None = None  # closed / server gone: fail every waiter
+        server._sessions.add(self)
         self._unsubscribe = server.bus.subscribe("**", self._on_event)
         self._remove_on_connect = server.bus.add_on_connect(self.resync)
 
@@ -66,6 +79,12 @@ class Session:
 
     # ---- events -------------------------------------------------------
     async def _on_event(self, event: dict) -> None:
+        if self._buffer is not None:  # applied after the resync snapshot, so they win over it
+            self._buffer.append(event)
+            return
+        await self._apply(event)
+
+    async def _apply(self, event: dict) -> None:
         if not self.state.involves(event):
             return
         self.log.write("event", event=event)
@@ -95,12 +114,18 @@ class Session:
         etype = event.get("type")
         data = event.get("data") or {}
         if etype == "permission.asked":
-            self._spawn(self._answer_permission(data))
+            self._ask_permission(data)
         elif data.get("sessionID") == self.id and self._compaction is not None and not self._compaction.done():
             if etype == "session.compaction.ended":
                 self._compaction.set_result(data)
             elif etype == "session.compaction.failed":
                 self._compaction.set_exception(RunError(data.get("error") or data))
+
+    def _ask_permission(self, request: dict) -> None:
+        if request.get("id") in self._answering:
+            return
+        self._answering.add(request.get("id"))
+        self._spawn(self._answer_permission(request))
 
     async def _answer_permission(self, request: dict) -> None:
         """Answer a permission request from this tree: callback decision, reject by default or on error."""
@@ -130,6 +155,7 @@ class Session:
     def _on_transition(self, kind: str, payload: dict) -> None:
         """React to state transitions (inject delivery, background jobs)."""
         if kind == "inbox.delivered":
+            self._inflight.pop(payload.get("inboxID"), None)  # delivered: a resync must not revive it
             if payload.get("inboxID") in self._injected:
                 self._injected.discard(payload["inboxID"])
                 self.log.write("inject.delivered", id=payload["inboxID"])
@@ -154,7 +180,15 @@ class Session:
 
     async def _wait(self, predicate: Callable[[], bool], timeout: float | None = None) -> None:
         async with self._cond:
-            await asyncio.wait_for(self._cond.wait_for(predicate), timeout)
+            await asyncio.wait_for(self._cond.wait_for(lambda: self._fatal is not None or predicate()), timeout)
+        if self._fatal is not None:
+            raise self._fatal
+
+    async def _fail(self, exc: BaseException) -> None:
+        """Wake every waiter with `exc` (session closed, server exited)."""
+        if self._fatal is None:
+            self._fatal = exc
+        await self._notify()
 
     def _spawn(self, coro) -> asyncio.Task:
         """Run slow work (callbacks, tracked runs) without blocking event dispatch."""
@@ -169,18 +203,36 @@ class Session:
         return r.json()["data"]
 
     async def resync(self) -> None:
-        """Re-read state from the server (startup, event-stream reconnect): missed events are gone."""
-        active = await self._get("/api/session/active")
-        jobs = await self._get("/api/experimental/job", sessionID=self.id, descendants="true", status="running")
-        inbox = await self._get(f"/api/session/{self.id}/inbox")
-        self.state.sessions |= {j["sessionID"] for j in jobs or [] if j.get("sessionID")}
-        self.state.reset(active=self.id in (active or {}), jobs=jobs or [], inbox=inbox or [])
-        for msg_id in self._inflight:  # sent but maybe not in the inbox yet
-            if msg_id not in self.state.quiet:
-                self.state.pending.add(msg_id)
-        self.log.write("resync", running=self.state.running, jobs=sorted(self.state.jobs),
-                       pending=sorted(self.state.pending))
-        await self._notify()
+        """Re-read state from the server (startup, event-stream reconnect): missed events are gone.
+
+        Reads jobs, then inbox, then active: the order the server moves through when background
+        work ends (job running -> result enqueued -> job done -> session active), so a snapshot
+        torn by concurrent progress can only look busier than it is. Events arriving meanwhile
+        are applied after the snapshot, so they correct it rather than being overwritten by it.
+        """
+        async with self._resync_lock:
+            self._buffer = []
+            try:
+                jobs = await self._get("/api/experimental/job", sessionID=self.id, descendants="true",
+                                       status="running")
+                inbox = await self._get(f"/api/session/{self.id}/inbox")
+                active = await self._get("/api/session/active")
+                self.state.sessions |= {j["sessionID"] for j in jobs or [] if j.get("sessionID")}
+                permissions = []
+                for sid in sorted(self.state.sessions):
+                    permissions += await self._get(f"/api/session/{sid}/permission") or []
+                self.state.reset(active=self.id in (active or {}), jobs=jobs or [], inbox=inbox or [])
+                for msg_id, wake in self._inflight.items():  # sent but maybe not in the inbox yet
+                    self.state.expect(msg_id, wake=wake)
+            finally:
+                buffered, self._buffer = self._buffer, None
+                for event in buffered:
+                    await self._apply(event)
+            for request in permissions:  # asked while we were not listening
+                self._ask_permission(request)
+            self.log.write("resync", running=self.state.running, jobs=sorted(self.state.jobs),
+                           pending=sorted(self.state.pending))
+            await self._notify()
 
     # ---- runs ---------------------------------------------------------
     def _reset_run(self) -> None:
@@ -195,7 +247,7 @@ class Session:
         """
         msg_id = msg_id or new_message_id()
         self.state.expect(msg_id, wake=wake)
-        self._inflight.add(msg_id)
+        self._inflight[msg_id] = wake
         body = {"id": msg_id, "text": text, "delivery": "steer", "resume": wake}
         try:
             for attempt in range(1, attempts + 1):
@@ -211,7 +263,7 @@ class Session:
             self.state.forget(msg_id)
             raise
         finally:
-            self._inflight.discard(msg_id)
+            self._inflight.pop(msg_id, None)
         return msg_id
 
     async def _drive(self, before: set[str], until: Until, *, raise_errors: bool) -> Turn | None:
@@ -220,6 +272,8 @@ class Session:
             while True:
                 done = (lambda: self.state.idle) if until == "tree" else (lambda: self.state.session_idle)
                 await self._wait(lambda: done() or self._outcome in ("failed", "interrupted"))
+                new = [m for m in await self.messages() if m.get("id") not in before]
+                self._outcome_from_history(new)
                 if self._outcome in ("failed", "interrupted"):
                     error = self._run_error or {"type": "session.failed"}
                     self.log.write("turn", error=error)
@@ -227,8 +281,7 @@ class Session:
                 completed = await self._after_success(until)
                 if completed is not None:
                     break
-            new = [m for m in await self.messages() if m.get("id") not in before]
-            turn = Turn.from_messages(new, completed=completed)
+            turn = Turn.from_messages(new, completed=completed)  # history read after the final round
             self.log.write("turn", **turn.to_record())
             return turn
         except Exception as e:
@@ -237,6 +290,19 @@ class Session:
             if not isinstance(e, RunError):
                 self.log.write("turn", error={"type": "client.error", "message": repr(e)})
             return None
+
+    def _outcome_from_history(self, new: list[dict]) -> None:
+        """The latest `idle` message records how the last run ended, even if its event was missed."""
+        if self._outcome is not None:
+            return
+        idles = [m for m in new if m.get("type") == "idle"]
+        if not idles:
+            return
+        latest = max(idles, key=lambda m: (m.get("time") or {}).get("created", 0))
+        outcome = latest.get("outcome")
+        if outcome in ("failed", "interrupted"):
+            self._outcome = outcome
+            self._run_error = latest.get("error") or {"type": f"session.{outcome}"}
 
     async def _after_success(self, until: Until) -> bool | None:
         """After a successful finish: True = done, False = done but incomplete (auto-continue
@@ -287,16 +353,21 @@ class Session:
         model: "str | ModelRef | None" = None,
         wait: bool = True,
         until: Until = "tree",
+        timeout: float | None = None,
     ) -> Turn | None:
         """Send a user message and (by default) wait until the session and its background work finish.
 
-        Raises SessionBusyError while not idle: mid-run input goes through inject().
+        Raises SessionBusyError while not idle: mid-run input goes through inject(); TimeoutError
+        after `timeout` seconds (the run keeps going on the server); SessionClosedError or
+        ServerExitedError if the session is closed or the server process dies meanwhile.
         """
+        if self._fatal is not None:
+            raise self._fatal
         if not self.state.idle:
             raise SessionBusyError(f"session {self.id} is busy; use inject() for mid-run input")
         msg_id = new_message_id()
         self.state.expect(msg_id, wake=True)  # look busy before the first await
-        self._inflight.add(msg_id)
+        self._inflight[msg_id] = True
         try:
             if model is not None:
                 r = await self.server.http.post(f"/api/session/{self.id}/model",
@@ -308,13 +379,13 @@ class Session:
             await self._send(text, wake=True, msg_id=msg_id)
         except BaseException:
             self.state.forget(msg_id)
-            self._inflight.discard(msg_id)
+            self._inflight.pop(msg_id, None)
             await self._notify()
             raise
         if not wait:
             self._spawn(self._drive(before, until, raise_errors=False))
             return None
-        return await self._drive(before, until, raise_errors=True)
+        return await asyncio.wait_for(self._drive(before, until, raise_errors=True), timeout)
 
     async def inject(self, text: str, *, wake: bool = False) -> str:
         """Put outside information in front of the model; returns its message id.
@@ -381,7 +452,15 @@ class Session:
         return data.get("text") or ""
 
     def close(self) -> None:
+        """Stop listening; anything waiting on this session raises SessionClosedError."""
         self._unsubscribe()
         self._remove_on_connect()
+        self.server._sessions.discard(self)
         for task in list(self._tasks):
             task.cancel()
+        if self._fatal is None:
+            self._fatal = SessionClosedError(f"session {self.id} was closed")
+            try:
+                asyncio.get_running_loop().create_task(self._notify())
+            except RuntimeError:  # no running loop: nobody can be waiting
+                pass

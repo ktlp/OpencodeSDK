@@ -26,6 +26,8 @@ class FakeServer:
         self.active: dict = {}
         self.jobs: list[dict] = []
         self.inbox: list[dict] = []
+        self.permissions: dict[str, list[dict]] = {}  # session id -> pending permission requests
+        self.gates: dict[tuple[str, str], asyncio.Event] = {}  # (method, path) held until the event is set
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         await asyncio.sleep(0.005)  # behave like real I/O: yield to the event loop
@@ -33,6 +35,8 @@ class FakeServer:
         method, path = request.method, request.url.path
         self.requests.append((method, path, body))
         self.headers.append(request.headers)
+        if (gate := self.gates.get((method, path))) is not None:
+            await gate.wait()
         if method == "POST" and self.raise_posts.get(path):
             raise self.raise_posts[path].pop(0)
         if method == "POST" and path in self.fail_posts:
@@ -51,6 +55,8 @@ class FakeServer:
             return httpx.Response(200, json={"data": self.active})
         if path == "/api/experimental/job":
             return httpx.Response(200, json={"data": self.jobs})
+        if method == "GET" and path.endswith("/permission"):
+            return httpx.Response(200, json={"data": self.permissions.get(path.split("/")[3], [])})
         if path.endswith("/inbox"):
             return httpx.Response(200, json={"data": self.inbox})
         return httpx.Response(200, json={"data": {}})

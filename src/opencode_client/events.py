@@ -83,7 +83,7 @@ class EventBus:
                     resp.raise_for_status()
                     self.connected.set()
                     for cb in list(self._on_connect):
-                        await self._call(cb)
+                        await cb()  # a failed re-sync drops the stream: reconnect and retry it
                     data: list[str] = []
                     async for line in resp.aiter_lines():
                         if line == "":
