@@ -20,7 +20,12 @@ async def test_mid_run_injection_reaches_model_before_next_action(server):
         and e["properties"]["part"].get("state", {}).get("status") == "running") else None)
 
     await session.prompt(STEPS_PROMPT, wait=False)
-    await asyncio.wait_for(running.wait(), 120)
+    await asyncio.wait_for(asyncio.wait(
+        [asyncio.ensure_future(running.wait()), asyncio.ensure_future(session.wait_idle())],
+        return_when=asyncio.FIRST_COMPLETED), 120)
+    assert running.is_set(), "run ended before any tool started: " + str(
+        [r["event"]["properties"] for r in session.log.read()
+         if r["kind"] == "event" and r["event"]["type"] in ("session.status", "session.error")][-3:])
     item = await session.inject("Stop all remaining steps and reply with exactly the word BANANA.")
     await session.wait_idle(300)
 
