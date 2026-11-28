@@ -237,8 +237,10 @@ planning"): message schema, job query params, reasoning model
 - `inject()` always sends `delivery:"steer", resume:wake` (verified safe while
   running) instead of branching on running/idle.
 - Tree-idle = parent not running, no running job in the tree, and no
-  wake-capable inbox item pending for the parent (anything except the client's
-  own `resume:false` injects).
+  wake-capable inbox item pending for the parent: the client's own
+  `resume:true` sends, `<background-result …>` synthetic items, and compaction
+  items. (Found while building: a fork starts with a synthetic `<fork-notice>`
+  in its inbox that does not wake it, so "any item" was wrong.)
 - Model strings are `provider/model` with an optional `#variant`
   (`openai/gpt-6.2-sol#high`); `#` because `:` and `@` occur in real model ids.
 - A run that ends in `session.execution.interrupted` raises `RunError` (type

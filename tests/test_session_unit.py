@@ -81,7 +81,8 @@ async def test_prompt_waits_for_background_jobs(fake, until_):
         assert task.done()
         return
     assert not task.done() and len(session.state.jobs) == 1
-    await feed(session, ev("session.inbox.enqueued", inboxID="msg_bg"), job("completed"))
+    bg_result = {"type": "synthetic", "payload": {"text": '<background-result kind="subagent">ok'}}
+    await feed(session, ev("session.inbox.enqueued", inboxID="msg_bg", item=bg_result), job("completed"))
     await asyncio.sleep(0.05)
     assert not task.done()  # the background result has not woken the parent yet
     await feed(session, ev("session.execution.started"), ev("session.inbox.delivered", inboxID="msg_bg"),
@@ -225,3 +226,95 @@ async def test_on_background_called_with_job_and_errors_logged(tmp_path):
     await feed(other, job("running"))
     await settle(other)
     assert "background.callback_error" in kinds(other)
+
+
+# ---- permissions, fork, compact (Task 7) ----------------------------------
+
+def asked(sid=SID, rid="per_1"):
+    return ev("permission.asked", sid, id=rid, action="external_directory", resources=["/etc"])
+
+
+def reply_path(sid=SID, rid="per_1"):
+    return f"/api/session/{sid}/permission/{rid}/reply"
+
+
+def permission_records(session):
+    return [r for r in session.log.read() if r["kind"] == "permission"]
+
+
+async def test_permission_default_rejects(fake):
+    srv, _, session = fake
+    await feed(session, asked())
+    await settle(session)
+    assert srv.posts(reply_path()) == [{"decision": "reject"}]
+    [rec] = permission_records(session)
+    assert rec["decision"] == "reject" and rec["status"] == 200
+
+
+async def test_permission_callback_once_for_child_session(tmp_path):
+    srv, _, session = make_session(tmp_path, on_permission=lambda req: "once")
+    await feed(session, ev("session.created", "ses_child", parentID=SID), asked("ses_child"))
+    await settle(session)
+    assert srv.posts(reply_path("ses_child")) == [{"decision": "once"}]
+
+
+@pytest.mark.parametrize("callback", [lambda req: "maybe", lambda req: 1 / 0])
+async def test_permission_callback_error_rejects(tmp_path, callback):
+    srv, _, session = make_session(tmp_path, on_permission=callback)
+    await feed(session, asked())
+    await settle(session)
+    assert srv.posts(reply_path()) == [{"decision": "reject"}]
+    assert permission_records(session)[0]["error"]
+
+
+async def test_permission_reply_failure_is_logged(fake):
+    srv, _, session = fake
+    srv.fail_posts.add(reply_path())
+    await feed(session, asked())
+    await settle(session)
+    [rec] = permission_records(session)
+    assert rec["status"] == 500 and "error" in rec
+
+
+async def test_fork_passes_before_and_logs_both(fake):
+    srv, _, session = fake
+    child = await session.fork("msg_x")
+    assert srv.posts(f"/api/session/{SID}/fork") == [{"before": "msg_x"}]
+    assert child.id == "ses_fork"
+    for s in (session, child):
+        [rec] = [r for r in s.log.read() if r["kind"] == "fork"]
+        assert rec == {**rec, "parent": SID, "child": "ses_fork", "before": "msg_x"}
+    await session.fork()
+    assert srv.posts(f"/api/session/{SID}/fork")[-1] == {}
+
+
+async def test_fork_and_compact_refuse_while_busy(fake):
+    _, _, session = fake
+    await feed(session, ev("session.execution.started"))
+    with pytest.raises(SessionBusyError):
+        await session.fork()
+    with pytest.raises(SessionBusyError):
+        await session.compact()
+
+
+async def test_compact_returns_summary(fake):
+    srv, _, session = fake
+    task = asyncio.create_task(session.compact())
+    await until(lambda: srv.posts(f"/api/session/{SID}/compact"))
+    assert srv.posts(f"/api/session/{SID}/compact") == [{"delivery": "queue"}]
+    await feed(session, ev("session.execution.started"), ev("session.compaction.started", reason="manual"),
+               ev("session.compaction.ended", text="## Objective\n- x", tokens={"output": 3}),
+               ev("session.execution.succeeded"))
+    assert await asyncio.wait_for(task, 2) == "## Objective\n- x"
+    [rec] = [r for r in session.log.read() if r["kind"] == "compact"]
+    assert rec["text"] == "## Objective\n- x" and rec["tokens"] == {"output": 3}
+
+
+async def test_compact_failure_raises(fake):
+    srv, _, session = fake
+    task = asyncio.create_task(session.compact())
+    await until(lambda: srv.posts(f"/api/session/{SID}/compact"))
+    await feed(session, ev("session.compaction.failed", error={"type": "x"}))
+    with pytest.raises(RunError) as err:
+        await asyncio.wait_for(task, 2)
+    assert err.value.error == {"type": "x"}

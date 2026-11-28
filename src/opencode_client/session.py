@@ -55,6 +55,7 @@ class Session:
         self._attempts = 0  # auto-continue rounds since the last user prompt()
         self._inflight: set[str] = set()  # message ids being sent (survive a resync)
         self._injected: set[str] = set()  # injected ids not yet delivered
+        self._compaction: asyncio.Future | None = None
         self._tasks: set[asyncio.Task] = set()
         self._unsubscribe = server.bus.subscribe("**", self._on_event)
         self._remove_on_connect = server.bus.add_on_connect(self.resync)
@@ -70,6 +71,7 @@ class Session:
         self.log.write("event", event=event)
         transitions = self.state.apply(event)
         self._track_outcome(event)
+        self._track_requests(event)
         for kind, payload in transitions:
             self._on_transition(kind, payload)
         await self._notify()
@@ -88,6 +90,42 @@ class Session:
         elif etype == "session.execution.interrupted":
             self._outcome = "interrupted"
             self._run_error = {"type": "session.interrupted"}
+
+    def _track_requests(self, event: dict) -> None:
+        etype = event.get("type")
+        data = event.get("data") or {}
+        if etype == "permission.asked":
+            self._spawn(self._answer_permission(data))
+        elif data.get("sessionID") == self.id and self._compaction is not None and not self._compaction.done():
+            if etype == "session.compaction.ended":
+                self._compaction.set_result(data)
+            elif etype == "session.compaction.failed":
+                self._compaction.set_exception(RunError(data.get("error") or data))
+
+    async def _answer_permission(self, request: dict) -> None:
+        """Answer a permission request from this tree: callback decision, reject by default or on error."""
+        decision, error = "reject", None
+        if self.on_permission is not None:
+            try:
+                result = self.on_permission(request)
+                if inspect.isawaitable(result):
+                    result = await result
+                if result not in ("once", "always", "reject"):
+                    raise ValueError(f"invalid permission decision: {result!r}")
+                decision = result
+            except Exception as e:
+                error = repr(e)
+        sid = request.get("sessionID") or self.id
+        status = None
+        try:
+            r = await self.server.http.post(f"/api/session/{sid}/permission/{request.get('id')}/reply",
+                                            json={"decision": decision})
+            status = r.status_code
+            r.raise_for_status()
+        except Exception as e:
+            error = (f"{error}; " if error else "") + f"reply failed: {e!r}"
+        self.log.write("permission", request=request, decision=decision, status=status,
+                       **({"error": error} if error else {}))
 
     def _on_transition(self, kind: str, payload: dict) -> None:
         """React to state transitions (inject delivery, background jobs)."""
@@ -315,6 +353,32 @@ class Session:
     def _require_idle(self, action: str) -> None:
         if not self.state.idle:
             raise SessionBusyError(f"cannot {action} session {self.id} while it is busy")
+
+    async def fork(self, before: str | None = None) -> "Session":
+        """Branch this conversation (before a message, or at its end) into a new session."""
+        self._require_idle("fork")
+        r = await self.server.http.post(f"/api/session/{self.id}/fork", json={"before": before} if before else {})
+        r.raise_for_status()
+        child = Session(self.server, r.json()["data"]["id"], on_permission=self.on_permission,
+                        on_background=self.on_background, auto_continue=self.auto_continue)
+        await child.resync()
+        for s in (self, child):
+            s.log.write("fork", parent=self.id, child=child.id, before=before)
+        return child
+
+    async def compact(self, *, timeout: float = 300) -> str:
+        """Summarize the conversation with opencode's compaction; returns the summary text."""
+        self._require_idle("compact")
+        self._compaction = asyncio.get_running_loop().create_future()
+        try:
+            r = await self.server.http.post(f"/api/session/{self.id}/compact", json={"delivery": "queue"})
+            r.raise_for_status()
+            data = await asyncio.wait_for(self._compaction, timeout)
+        finally:
+            self._compaction = None
+        await self.wait_idle(timeout, until="session")
+        self.log.write("compact", text=data.get("text"), tokens=data.get("tokens"))
+        return data.get("text") or ""
 
     def close(self) -> None:
         self._unsubscribe()

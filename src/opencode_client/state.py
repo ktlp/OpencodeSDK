@@ -2,13 +2,27 @@
 
 The tree is the root session plus every subagent session started from it (recursively).
 It is idle only when the root is not running, no background job of the tree is running,
-and no inbox item that would wake the root is waiting. The last condition matters because
+and no inbox item that would wake the root is waiting (our own resume=True sends, background
+results, compactions). The last condition matters because
 a finished background job enqueues its result before reporting "completed", and the root
 wakes only after that.
 """
 from __future__ import annotations
 
 Transition = tuple[str, dict]
+
+def wakes(item: dict | None) -> bool:
+    """Whether an inbox item we did not send ourselves will wake the session.
+
+    Background results and compactions do. Others wait for the next run, e.g. the fork notice
+    a forked session starts with, or input another client sent with resume=false.
+    """
+    item = item or {}
+    if item.get("type") == "compaction":
+        return True
+    text = str((item.get("payload") or {}).get("text") or "")
+    return item.get("type") == "synthetic" and text.lstrip().startswith("<background-result")
+
 
 _ROOT_DONE = {"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"}
 
@@ -19,8 +33,9 @@ class TreeState:
         self.sessions: set[str] = {root}
         self.running = False
         self.jobs: dict[str, dict] = {}
-        self.pending: set[str] = set()  # wake-capable inbox items of the root
+        self.pending: set[str] = set()  # inbox items of the root that will wake it
         self.quiet: set[str] = set()  # items we sent with resume=False: they wait without waking
+        self._expected: set[str] = set()  # items we sent with resume=True
 
     @property
     def session_idle(self) -> bool:
@@ -42,11 +57,16 @@ class TreeState:
         return isinstance(info, dict) and info.get("sessionID") in self.sessions
 
     def expect(self, message_id: str, *, wake: bool) -> None:
-        (self.pending if wake else self.quiet).add(message_id)
+        if wake:
+            self.pending.add(message_id)
+            self._expected.add(message_id)
+        else:
+            self.quiet.add(message_id)
 
     def forget(self, message_id: str) -> None:
         self.pending.discard(message_id)
         self.quiet.discard(message_id)
+        self._expected.discard(message_id)
 
     def apply(self, event: dict) -> list[Transition]:
         etype = event.get("type")
@@ -70,7 +90,7 @@ class TreeState:
                 self.running = False
             elif etype == "session.inbox.enqueued":
                 inbox_id = data.get("inboxID")
-                if inbox_id and inbox_id not in self.quiet:
+                if inbox_id and inbox_id not in self.quiet and (inbox_id in self._expected or wakes(data.get("item"))):
                     self.pending.add(inbox_id)
             elif etype == "session.inbox.delivered":
                 inbox_id = data.get("inboxID")
@@ -108,4 +128,6 @@ class TreeState:
                      if j.get("status") == "running" and j.get("sessionID") in self.sessions}
         inbox_ids = {i["id"] for i in inbox if i.get("id")}
         self.quiet &= inbox_ids
-        self.pending = inbox_ids - self.quiet
+        self._expected &= inbox_ids
+        self.pending = {i["id"] for i in inbox
+                        if i.get("id") and i["id"] not in self.quiet and (i["id"] in self._expected or wakes(i))}
