@@ -3,6 +3,8 @@ import pytest
 from opencode_client.queue import format_marker
 from opencode_client.server import OpencodeServer
 
+from .conftest import TEST_MODEL
+
 pytestmark = pytest.mark.integration
 
 ECHO_PROMPT = "Run the shell command `echo hi` with your bash tool, then reply with the word done."
@@ -27,7 +29,7 @@ async def _echo_in(server: OpencodeServer, sid: str) -> list[str]:
 
 
 async def test_server_starts_and_is_healthy(tmp_path):
-    server = await OpencodeServer.start(directory=tmp_path, log_dir=tmp_path / "logs")
+    server = await OpencodeServer.start(directory=tmp_path, log_dir=tmp_path / "logs", model=TEST_MODEL)
     try:
         assert (await server.http.get("/global/health")).status_code == 200
     finally:
@@ -36,7 +38,7 @@ async def test_server_starts_and_is_healthy(tmp_path):
 
 
 async def test_plugin_appends_queued_item_to_next_tool_result(tmp_path):
-    server = await OpencodeServer.start(directory=tmp_path, log_dir=tmp_path / "logs")
+    server = await OpencodeServer.start(directory=tmp_path, log_dir=tmp_path / "logs", model=TEST_MODEL)
     try:
         sid = (await server.http.post("/session", json={})).json()["id"]
         item = server.queue.enqueue(sid, "PINEAPPLE-7")
@@ -50,7 +52,7 @@ async def test_plugin_appends_queued_item_to_next_tool_result(tmp_path):
 async def test_plugin_failure_does_not_break_tool(tmp_path):
     bogus_root = tmp_path / "not_a_dir"
     bogus_root.write_text("x")
-    server = await OpencodeServer.start(directory=tmp_path, inject_root=bogus_root, log_dir=tmp_path / "logs")
+    server = await OpencodeServer.start(directory=tmp_path, inject_root=bogus_root, log_dir=tmp_path / "logs", model=TEST_MODEL)
     try:
         _, outputs = await _run_echo(server)
         assert any("hi" in o for o in outputs), outputs

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 from .log import SessionLog
+from .queue import InjectItem, find_marker_ids, format_marker
 
 if TYPE_CHECKING:
     from .server import OpencodeServer
@@ -78,6 +79,7 @@ class Session:
         self._idle = asyncio.Event()
         self._idle.set()
         self._run_error: dict | None = None
+        self._delivered: set[str] = set()
         self._unsubscribe = server.bus.subscribe(session_id, self._on_event)
         server.bus.add_on_connect(self.sync_status)
 
@@ -87,14 +89,37 @@ class Session:
         etype = event.get("type")
         props = event.get("properties") or {}
         if etype == "session.status":
-            if (props.get("status") or {}).get("type") == "idle":
+            st = props.get("status") or {}
+            if st.get("type") == "idle":
                 await self._set_idle()
+            elif st.get("type") == "retry" and st.get("action"):
+                await self._abort_for_action(st)
             else:
                 self._set_busy()
         elif etype == "session.idle":
             await self._set_idle()
         elif etype == "session.error":
-            self._run_error = props.get("error") or {"name": "UnknownError"}
+            if self._run_error is None:  # keep the first (root-cause) error of the run
+                self._run_error = props.get("error") or {"name": "UnknownError"}
+        elif etype == "message.part.updated":
+            self._log_tool_deliveries(props.get("part") or {})
+
+    async def _abort_for_action(self, status: dict) -> None:
+        """opencode retries forever on errors that need the user (e.g. free-tier limit): give up instead."""
+        self._run_error = {"name": "RetryRequiresAction",
+                           "data": {"message": status.get("message"), "action": status.get("action")}}
+        await self.server.http.post(f"/session/{self.id}/abort")
+        await self._set_idle()
+
+    def _log_tool_deliveries(self, part: dict) -> None:
+        state = part.get("state") or {}
+        if part.get("type") != "tool" or state.get("status") != "completed":
+            return
+        for item_id in find_marker_ids(str(state.get("output", ""))):
+            if item_id not in self._delivered:
+                self._delivered.add(item_id)
+                self.log.write("inject.delivered", id=item_id, via="tool_result",
+                               callID=part.get("callID"), tool=part.get("tool"))
 
     def _set_busy(self) -> None:
         self.busy = True
@@ -103,6 +128,26 @@ class Session:
     async def _set_idle(self) -> None:
         self.busy = False
         self._idle.set()
+        await self._drain()
+
+    async def _drain(self) -> None:
+        """Deliver queued items that no tool result picked up, as a message."""
+        items = self.server.queue.claim_all(self.id)
+        if not items:
+            return
+        parts = [{"type": "text", "text": format_marker(i).lstrip("\n")} for i in items]
+        provider, model_id = self.server.model
+        body: dict = {"model": {"providerID": provider, "modelID": model_id}, "parts": parts}
+        if any(i.wake for i in items):
+            self._set_busy()
+            r = await self.server.http.post(f"/session/{self.id}/prompt_async", json=body)
+        else:
+            body["noReply"] = True
+            r = await self.server.http.post(f"/session/{self.id}/message", json=body)
+        r.raise_for_status()
+        for i in items:
+            self._delivered.add(i.id)
+            self.log.write("inject.delivered", id=i.id, via="message")
 
     async def sync_status(self) -> None:
         """Re-read busy/idle from the server (used at startup and after the event stream reconnects)."""
@@ -121,6 +166,18 @@ class Session:
 
     async def wait_idle(self, timeout: float | None = None) -> None:
         await asyncio.wait_for(self._idle.wait(), timeout)
+
+    async def inject(self, text: str, *, wake: bool = False) -> InjectItem:
+        """Put outside information in front of the model.
+
+        Busy: the plugin appends it to the next tool result (before the model's next action).
+        Idle, or the run ends first: sent as a message; wake=True makes the model respond now.
+        """
+        item = self.server.queue.enqueue(self.id, text, wake=wake)
+        self.log.write("inject.queued", id=item.id, text=text, wake=wake)
+        if not self.busy:
+            await self._drain()
+        return item
 
     async def prompt(
         self,
@@ -147,6 +204,10 @@ class Session:
         if not wait:
             return None
         await self.wait_idle()
+        if self._run_error is not None:
+            error, self._run_error = self._run_error, None
+            self.log.write("turn", error=error)
+            raise RunError(error)
         new = [m for m in await self.messages() if m["info"]["id"] not in before and m["info"]["role"] == "assistant"]
         turn = Turn.from_messages(new)
         self.log.write(

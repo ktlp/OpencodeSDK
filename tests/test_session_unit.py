@@ -1,0 +1,136 @@
+"""Session behaviour against a fake opencode server (no model, no network)."""
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from opencode_client.events import EventBus
+from opencode_client.queue import InjectQueue, format_marker
+from opencode_client.server import OpencodeServer
+from opencode_client.session import RunError, Session
+
+SID = "ses_test"
+
+
+class FakeServer:
+    """Records requests; answers the endpoints Session uses."""
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str, dict | None]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        self.requests.append((request.method, request.url.path, body))
+        path = request.url.path
+        if path == "/session/status":
+            return httpx.Response(200, json={})
+        if path == f"/session/{SID}/message" and request.method == "GET":
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json={})
+
+    def posts(self, path: str) -> list[dict | None]:
+        return [b for m, p, b in self.requests if m == "POST" and p == path]
+
+
+@pytest.fixture
+def fake(tmp_path):
+    fake = FakeServer()
+    http = httpx.AsyncClient(base_url="http://fake", transport=httpx.MockTransport(fake))
+    server = OpencodeServer(http, EventBus(http), InjectQueue(tmp_path / "inject"), log_dir=tmp_path / "logs")
+    return fake, Session(server, SID)
+
+
+def status(kind: str, **extra) -> dict:
+    return {"type": "session.status", "properties": {"sessionID": SID, "status": {"type": kind, **extra}}}
+
+
+IDLE = {"type": "session.idle", "properties": {"sessionID": SID}}
+
+
+async def test_idle_inject_sends_noreply_message(fake):
+    server, session = fake
+    item = await session.inject("price changed to 42")
+
+    [body] = server.posts(f"/session/{SID}/message")
+    assert body["noReply"] is True
+    assert body["parts"] == [{"type": "text", "text": format_marker(item).lstrip("\n")}]
+    delivered = [r for r in session.log.read() if r["kind"] == "inject.delivered"]
+    assert [(r["id"], r["via"]) for r in delivered] == [(item.id, "message")]
+
+
+async def test_wake_inject_sends_prompt_async(fake):
+    server, session = fake
+    item = await session.inject("urgent: stop", wake=True)
+
+    [body] = server.posts(f"/session/{SID}/prompt_async")
+    assert "noReply" not in body
+    assert item.id in body["parts"][0]["text"]
+    assert server.posts(f"/session/{SID}/message") == []
+
+
+async def test_busy_inject_is_queued_not_sent(fake):
+    server, session = fake
+    await session._on_event(status("busy"))
+    await session.inject("later")
+
+    assert server.posts(f"/session/{SID}/message") == []
+    assert session.server.queue.pending(SID) == 1
+
+
+async def test_error_then_idle_drains_queue(fake):
+    server, session = fake
+    await session._on_event(status("busy"))
+    await session.inject("queued while busy")
+    await session._on_event({"type": "session.error",
+                             "properties": {"sessionID": SID, "error": {"name": "APIError"}}})
+    await session._on_event(IDLE)
+
+    assert len(server.posts(f"/session/{SID}/message")) == 1
+    assert session.busy is False
+    assert session.server.queue.pending(SID) == 0
+
+
+async def test_tool_result_marker_logged_once(fake):
+    server, session = fake
+    await session._on_event(status("busy"))
+    item = await session.inject("new info")
+    session.server.queue.claim_all(SID)  # what the plugin does
+    part_event = {"type": "message.part.updated", "properties": {"sessionID": SID, "part": {
+        "type": "tool", "tool": "bash", "callID": "call_1",
+        "state": {"status": "completed", "output": "hi" + format_marker(item)}}}}
+
+    await session._on_event(part_event)
+    await session._on_event(part_event)
+
+    delivered = [r for r in session.log.read() if r["kind"] == "inject.delivered"]
+    assert [(r["id"], r["via"], r["callID"], r["tool"]) for r in delivered] == [(item.id, "tool_result", "call_1", "bash")]
+
+
+async def test_prompt_raises_run_error_after_session_error(fake):
+    server, session = fake
+    task = asyncio.create_task(session.prompt("hi"))
+    await asyncio.sleep(0.05)
+    await session._on_event({"type": "session.error",
+                             "properties": {"sessionID": SID, "error": {"name": "APIError", "data": {"message": "boom"}}}})
+    await session._on_event(IDLE)
+
+    with pytest.raises(RunError, match="boom"):
+        await asyncio.wait_for(task, 2)
+
+
+async def test_retry_requiring_user_action_aborts_and_raises(fake):
+    server, session = fake
+    task = asyncio.create_task(session.prompt("hi"))
+    await asyncio.sleep(0.05)
+    await session._on_event(status("retry", attempt=1, message="Free usage exceeded",
+                                   action={"reason": "free_tier_limit", "provider": "opencode",
+                                           "title": "Free limit reached", "message": "Subscribe", "label": "Go"}))
+
+    await session._on_event({"type": "session.error", "properties": {  # opencode reports the abort
+        "sessionID": SID, "error": {"name": "MessageAbortedError", "data": {"message": "aborted"}}}})
+
+    with pytest.raises(RunError, match="Free usage exceeded"):
+        await asyncio.wait_for(task, 2)
+    assert len(server.posts(f"/session/{SID}/abort")) == 1
+    assert session.busy is False

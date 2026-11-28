@@ -2,6 +2,8 @@ import pytest
 
 from opencode_client.server import OpencodeServer
 
+from .conftest import TEST_MODEL
+
 pytestmark = pytest.mark.integration
 
 
@@ -30,7 +32,7 @@ async def test_log_contains_events_and_turn(server):
 
 
 async def test_long_run_exceeds_http_timeout(tmp_path):
-    srv = await OpencodeServer.start(directory=tmp_path, log_dir=tmp_path / "logs", http_timeout=2)
+    srv = await OpencodeServer.start(directory=tmp_path, log_dir=tmp_path / "logs", http_timeout=2, model=TEST_MODEL)
     try:
         session = await srv.session()
         turn = await session.prompt(
