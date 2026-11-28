@@ -134,3 +134,46 @@ async def test_retry_requiring_user_action_aborts_and_raises(fake):
         await asyncio.wait_for(task, 2)
     assert len(server.posts(f"/session/{SID}/abort")) == 1
     assert session.busy is False
+
+
+def permission_event(pid: str = "per_1") -> dict:
+    return {"type": "permission.asked", "properties": {
+        "id": pid, "sessionID": SID, "permission": "bash", "patterns": ["rm -rf /tmp/x"], "metadata": {}, "always": []}}
+
+
+async def test_permission_default_rejects(fake):
+    server, session = fake
+    await session._on_event(permission_event())
+
+    assert server.posts(f"/session/{SID}/permissions/per_1") == [{"response": "reject"}]
+    [rec] = [r for r in session.log.read() if r["kind"] == "permission"]
+    assert rec["decision"] == "reject" and rec["request"]["permission"] == "bash"
+
+
+async def test_permission_callback_decision_sent(fake):
+    server, session = fake
+    seen = []
+
+    async def allow(request):
+        seen.append(request["patterns"])
+        return "once"
+
+    session.on_permission = allow
+    await session._on_event(permission_event("per_2"))
+
+    assert seen == [["rm -rf /tmp/x"]]
+    assert server.posts(f"/session/{SID}/permissions/per_2") == [{"response": "once"}]
+
+
+async def test_permission_callback_error_rejects(fake):
+    server, session = fake
+
+    def broken(request):
+        raise RuntimeError("callback bug")
+
+    session.on_permission = broken
+    await session._on_event(permission_event("per_3"))
+
+    assert server.posts(f"/session/{SID}/permissions/per_3") == [{"response": "reject"}]
+    [rec] = [r for r in session.log.read() if r["kind"] == "permission"]
+    assert rec["decision"] == "reject" and "callback bug" in rec["error"]

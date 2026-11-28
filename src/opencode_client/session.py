@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Awaitable, Callable
 
@@ -103,6 +104,22 @@ class Session:
                 self._run_error = props.get("error") or {"name": "UnknownError"}
         elif etype == "message.part.updated":
             self._log_tool_deliveries(props.get("part") or {})
+        elif etype == "permission.asked":
+            await self._answer_permission(props)
+
+    async def _answer_permission(self, request: dict) -> None:
+        decision, error = "reject", None
+        if self.on_permission is not None:
+            try:
+                result = self.on_permission(request)
+                decision = await result if inspect.isawaitable(result) else result
+                if decision not in ("once", "always", "reject"):
+                    raise ValueError(f"invalid permission decision: {decision!r}")
+            except Exception as e:
+                decision, error = "reject", repr(e)
+        await self.server.http.post(
+            f"/session/{self.id}/permissions/{request['id']}", json={"response": decision})
+        self.log.write("permission", request=request, decision=decision, **({"error": error} if error else {}))
 
     async def _abort_for_action(self, status: dict) -> None:
         """opencode retries forever on errors that need the user (e.g. free-tier limit): give up instead."""
