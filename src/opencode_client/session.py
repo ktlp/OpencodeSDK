@@ -81,6 +81,7 @@ class Session:
         self._idle.set()
         self._run_error: dict | None = None
         self._delivered: set[str] = set()
+        self._compacted = asyncio.Event()
         self._unsubscribe = server.bus.subscribe(session_id, self._on_event)
         server.bus.add_on_connect(self.sync_status)
 
@@ -104,6 +105,8 @@ class Session:
                 self._run_error = props.get("error") or {"name": "UnknownError"}
         elif etype == "message.part.updated":
             self._log_tool_deliveries(props.get("part") or {})
+        elif etype == "session.compacted":
+            self._compacted.set()
         elif etype == "permission.asked":
             await self._answer_permission(props)
 
@@ -233,6 +236,32 @@ class Session:
             tool_calls=turn.tool_calls, tokens=turn.tokens, cost=turn.cost, messages=turn.messages,
         )
         return turn
+
+    def _require_idle(self, action: str) -> None:
+        if self.busy:
+            raise SessionBusyError(f"cannot {action} session {self.id} while a run is in progress")
+
+    async def fork(self, at_message_id: str | None = None) -> "Session":
+        """Branch this conversation (at a message, or at its end) into a new session."""
+        self._require_idle("fork")
+        body = {"messageID": at_message_id} if at_message_id else {}
+        r = await self.server.http.post(f"/session/{self.id}/fork", json=body)
+        r.raise_for_status()
+        child = Session(self.server, r.json()["id"], on_permission=self.on_permission)
+        for s in (self, child):
+            s.log.write("fork", parent=self.id, child=child.id, at_message_id=at_message_id)
+        return child
+
+    async def compact(self, model: tuple[str, str] | None = None, *, timeout: float = 300) -> None:
+        """Summarize the conversation with opencode's compaction to free context."""
+        self._require_idle("compact")
+        provider, model_id = model or self.server.model
+        self._compacted.clear()
+        r = await self.server.http.post(
+            f"/session/{self.id}/summarize", json={"providerID": provider, "modelID": model_id}, timeout=timeout)
+        r.raise_for_status()
+        await asyncio.wait_for(self._compacted.wait(), timeout)
+        self.log.write("compact", model=[provider, model_id])
 
     def close(self) -> None:
         self._unsubscribe()

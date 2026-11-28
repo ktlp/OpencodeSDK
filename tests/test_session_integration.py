@@ -41,3 +41,26 @@ async def test_long_run_exceeds_http_timeout(tmp_path):
         assert any(c["tool"] == "bash" for c in turn.tool_calls)
     finally:
         await srv.close()
+
+
+async def test_fork_branches_history(server):
+    session = await server.session()
+    await session.prompt("Remember the number 41. Reply with only: OK")
+    parent_count = len(await session.messages())
+
+    child = await session.fork()
+    turn = await child.prompt("What number did I ask you to remember? Reply with only the number.")
+
+    assert "41" in turn.text
+    assert len(await session.messages()) == parent_count
+
+
+async def test_compact_emits_compacted_and_keeps_facts(server):
+    session = await server.session()
+    await session.prompt("Remember the number 41. Reply with only: OK")
+    await session.prompt("Name a colour. Reply with one word.")
+    await session.compact()
+
+    assert any(r["kind"] == "compact" for r in session.log.read())
+    turn = await session.prompt("What number did I ask you to remember? Reply with only the number.")
+    assert "41" in turn.text

@@ -8,7 +8,7 @@ import pytest
 from opencode_client.events import EventBus
 from opencode_client.queue import InjectQueue, format_marker
 from opencode_client.server import OpencodeServer
-from opencode_client.session import RunError, Session
+from opencode_client.session import RunError, Session, SessionBusyError
 
 SID = "ses_test"
 
@@ -27,6 +27,8 @@ class FakeServer:
             return httpx.Response(200, json={})
         if path == f"/session/{SID}/message" and request.method == "GET":
             return httpx.Response(200, json=[])
+        if path == f"/session/{SID}/fork":
+            return httpx.Response(200, json={"id": "ses_child"})
         return httpx.Response(200, json={})
 
     def posts(self, path: str) -> list[dict | None]:
@@ -177,3 +179,36 @@ async def test_permission_callback_error_rejects(fake):
     assert server.posts(f"/session/{SID}/permissions/per_3") == [{"response": "reject"}]
     [rec] = [r for r in session.log.read() if r["kind"] == "permission"]
     assert rec["decision"] == "reject" and "callback bug" in rec["error"]
+
+
+async def test_fork_and_compact_refuse_while_busy(fake):
+    server, session = fake
+    await session._on_event(status("busy"))
+    with pytest.raises(SessionBusyError):
+        await session.fork()
+    with pytest.raises(SessionBusyError):
+        await session.compact()
+    assert server.posts(f"/session/{SID}/fork") == [] and server.posts(f"/session/{SID}/summarize") == []
+
+
+async def test_fork_logs_in_both_sessions(fake):
+    server, session = fake
+    child = await session.fork(at_message_id="msg_5")
+
+    assert child.id == "ses_child"
+    assert server.posts(f"/session/{SID}/fork") == [{"messageID": "msg_5"}]
+    for s in (session, child):
+        [rec] = [r for r in s.log.read() if r["kind"] == "fork"]
+        assert (rec["parent"], rec["child"], rec["at_message_id"]) == (SID, "ses_child", "msg_5")
+
+
+async def test_compact_sends_model_and_waits_for_compacted(fake):
+    server, session = fake
+    task = asyncio.create_task(session.compact())
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    await session._on_event({"type": "session.compacted", "properties": {"sessionID": SID}})
+    await asyncio.wait_for(task, 2)
+
+    assert server.posts(f"/session/{SID}/summarize") == [{"providerID": "opencode", "modelID": "big-pickle"}]
+    assert [r["kind"] for r in session.log.read() if r["kind"] == "compact"] == ["compact"]
