@@ -4,8 +4,9 @@ import pytest
 
 from opencode_client.server import OpencodeServer
 
-# Model for integration tests, as "provider/model". The free opencode models are rate-limited.
-TEST_MODEL = tuple(os.environ.get("OPENCODE_TEST_MODEL", "opencode/big-pickle").split("/", 1))
+# Models for integration tests, as "provider/model[#variant]" (ChatGPT login by default).
+TEST_MODEL = os.environ.get("OPENCODE_TEST_MODEL", "openai/gpt-6.2-astra-fast")
+REASONING_MODEL = os.environ.get("OPENCODE_REASONING_MODEL", "openai/gpt-6.2-sol#high")
 
 
 @pytest.fixture

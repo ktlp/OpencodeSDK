@@ -1,6 +1,7 @@
-"""Async Python client for an opencode server."""
-from .queue import InjectItem
+"""Async Python client for an OpenCode 2 server."""
+from .model import ModelRef
 from .server import OpencodeServer
-from .session import RunError, Session, SessionBusyError, Turn
+from .session import Session, SessionBusyError
+from .turn import RunError, Turn
 
-__all__ = ["OpencodeServer", "Session", "Turn", "InjectItem", "RunError", "SessionBusyError"]
+__all__ = ["OpencodeServer", "Session", "Turn", "RunError", "SessionBusyError", "ModelRef"]
