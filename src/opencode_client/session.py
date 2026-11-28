@@ -79,10 +79,19 @@ class Session:
         self.busy = False
         self._idle = asyncio.Event()
         self._idle.set()
+        # Set when we start a run (prompt / wake drain): idle signals are ignored until the server
+        # reports busy, so a stale or duplicated idle event can't end our wait early.
+        self._awaiting_busy = False
         self._run_error: dict | None = None
+        self._errored = asyncio.Event()
         self._delivered: set[str] = set()
         self._compacted = asyncio.Event()
-        self._unsubscribe = server.bus.subscribe(session_id, self._on_event)
+        self._children: set[str] = set()
+        self._tasks: set[asyncio.Task] = set()
+        self._unsubscribe = [
+            server.bus.subscribe(session_id, self._on_event),
+            server.bus.subscribe("**", self._watch_children),
+        ]
         server.bus.add_on_connect(self.sync_status)
 
     # ---- events -------------------------------------------------------
@@ -93,22 +102,51 @@ class Session:
         if etype == "session.status":
             st = props.get("status") or {}
             if st.get("type") == "idle":
-                await self._set_idle()
+                await self._on_idle_signal()
             elif st.get("type") == "retry" and st.get("action"):
                 await self._abort_for_action(st)
             else:
+                self._awaiting_busy = False
                 self._set_busy()
         elif etype == "session.idle":
-            await self._set_idle()
+            await self._on_idle_signal()
         elif etype == "session.error":
-            if self._run_error is None:  # keep the first (root-cause) error of the run
-                self._run_error = props.get("error") or {"name": "UnknownError"}
+            self._record_error(props.get("error") or {"name": "UnknownError"})
+            await self.sync_status()  # a run that fails before it starts emits no idle event
         elif etype == "message.part.updated":
             self._log_tool_deliveries(props.get("part") or {})
         elif etype == "session.compacted":
             self._compacted.set()
         elif etype == "permission.asked":
-            await self._answer_permission(props)
+            self._spawn(self._answer_permission(props))
+
+    async def _watch_children(self, event: dict) -> None:
+        """Track subagent sessions (the `task` tool) started from this session or its subagents."""
+        if event.get("type") != "session.created":
+            return
+        info = (event.get("properties") or {}).get("info") or {}
+        child = info.get("id")
+        if child and child not in self._children and info.get("parentID") in self._children | {self.id}:
+            self._children.add(child)
+            self._unsubscribe.append(self.server.bus.subscribe(child, self._on_child_event))
+            self.log.write("event", event=event)
+
+    async def _on_child_event(self, event: dict) -> None:
+        """Subagent events: log them, and answer their permission requests (or their run blocks)."""
+        self.log.write("event", event=event)
+        if event.get("type") == "permission.asked":
+            self._spawn(self._answer_permission(event.get("properties") or {}))
+
+    def _spawn(self, coro) -> None:
+        """Run slow work (e.g. a permission callback waiting on a human) without blocking event dispatch."""
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def _record_error(self, error: dict) -> None:
+        if self._run_error is None:  # keep the first (root-cause) error of the run
+            self._run_error = error
+        self._errored.set()
 
     async def _answer_permission(self, request: dict) -> None:
         decision, error = "reject", None
@@ -120,16 +158,19 @@ class Session:
                     raise ValueError(f"invalid permission decision: {decision!r}")
             except Exception as e:
                 decision, error = "reject", repr(e)
-        await self.server.http.post(
-            f"/session/{self.id}/permissions/{request['id']}", json={"response": decision})
+        sid = request.get("sessionID") or self.id
+        await self.server.http.post(f"/session/{sid}/permissions/{request['id']}", json={"response": decision})
         self.log.write("permission", request=request, decision=decision, **({"error": error} if error else {}))
 
     async def _abort_for_action(self, status: dict) -> None:
         """opencode retries forever on errors that need the user (e.g. free-tier limit): give up instead."""
-        self._run_error = {"name": "RetryRequiresAction",
-                           "data": {"message": status.get("message"), "action": status.get("action")}}
-        await self.server.http.post(f"/session/{self.id}/abort")
-        await self._set_idle()
+        self._record_error({"name": "RetryRequiresAction",
+                            "data": {"message": status.get("message"), "action": status.get("action")}})
+        try:
+            await self.server.http.post(f"/session/{self.id}/abort")
+        finally:
+            self._awaiting_busy = False
+            await self._become_idle()
 
     def _log_tool_deliveries(self, part: dict) -> None:
         state = part.get("state") or {}
@@ -145,38 +186,62 @@ class Session:
         self.busy = True
         self._idle.clear()
 
-    async def _set_idle(self) -> None:
-        self.busy = False
-        self._idle.set()
-        await self._drain()
+    async def _on_idle_signal(self) -> None:
+        if not self._awaiting_busy:
+            await self._become_idle()
 
-    async def _drain(self) -> None:
-        """Deliver queued items that no tool result picked up, as a message."""
-        items = self.server.queue.claim_all(self.id)
-        if not items:
-            return
-        parts = [{"type": "text", "text": format_marker(i).lstrip("\n")} for i in items]
-        provider, model_id = self.server.model
-        body: dict = {"model": {"providerID": provider, "modelID": model_id}, "parts": parts}
-        if any(i.wake for i in items):
-            self._set_busy()
-            r = await self.server.http.post(f"/session/{self.id}/prompt_async", json=body)
-        else:
-            body["noReply"] = True
-            r = await self.server.http.post(f"/session/{self.id}/message", json=body)
-        r.raise_for_status()
-        for i in items:
-            self._delivered.add(i.id)
-            self.log.write("inject.delivered", id=i.id, via="message")
+    async def _become_idle(self) -> None:
+        """Deliver leftover injections first, then release wait_idle() (unless a wake run started)."""
+        started_wake = False
+        try:
+            started_wake = await self._drain()
+        finally:
+            if not started_wake:
+                self.busy = False
+                self._idle.set()
+        if not started_wake and self.server.queue.pending(self.id):
+            await self._become_idle()  # an inject() raced with the drain while we still looked busy
+
+    async def _drain(self) -> bool:
+        """Send queued items as a message. Items are deleted only after the server accepted them.
+
+        Returns True if a wake item started a new run.
+        """
+        while items := self.server.queue.claim_all(self.id, keep=True):
+            parts = [{"type": "text", "text": format_marker(i).lstrip("\n")} for i in items]
+            provider, model_id = self.server.model
+            body: dict = {"model": {"providerID": provider, "modelID": model_id}, "parts": parts}
+            wake = any(i.wake for i in items)
+            try:
+                if wake:
+                    self._awaiting_busy = True
+                    self._set_busy()
+                    r = await self.server.http.post(f"/session/{self.id}/prompt_async", json=body)
+                else:
+                    body["noReply"] = True
+                    r = await self.server.http.post(f"/session/{self.id}/message", json=body)
+                r.raise_for_status()
+            except BaseException:
+                self._awaiting_busy = False
+                self.server.queue.release(self.id, items)
+                raise
+            self.server.queue.ack(self.id, items)
+            for i in items:
+                self._delivered.add(i.id)
+                self.log.write("inject.delivered", id=i.id, via="message")
+            if wake:
+                return True
+        return False
 
     async def sync_status(self) -> None:
-        """Re-read busy/idle from the server (used at startup and after the event stream reconnects)."""
+        """Re-read busy/idle from the server (startup, event-stream reconnect, after an error)."""
         statuses = (await self.server.http.get("/session/status")).json()
         status = statuses.get(self.id)
+        self._awaiting_busy = False
         if status and status.get("type") != "idle":
             self._set_busy()
         else:
-            await self._set_idle()
+            await self._become_idle()
 
     # ---- API ----------------------------------------------------------
     async def messages(self) -> list[dict]:
@@ -192,6 +257,7 @@ class Session:
 
         Busy: the plugin appends it to the next tool result (before the model's next action).
         Idle, or the run ends first: sent as a message; wake=True makes the model respond now.
+        If sending fails the item stays queued and the error is raised.
         """
         item = self.server.queue.enqueue(self.id, text, wake=wake)
         self.log.write("inject.queued", id=item.id, text=text, wake=wake)
@@ -216,6 +282,8 @@ class Session:
         if system is not None:
             body["system"] = system
         self._run_error = None
+        self._errored.clear()
+        self._awaiting_busy = True
         self._set_busy()
         r = await self.server.http.post(f"/session/{self.id}/prompt_async", json=body)
         if r.is_error:
@@ -253,15 +321,30 @@ class Session:
         return child
 
     async def compact(self, model: tuple[str, str] | None = None, *, timeout: float = 300) -> None:
-        """Summarize the conversation with opencode's compaction to free context."""
+        """Summarize the conversation with opencode's compaction to free context.
+
+        Raises RunError if compaction fails (opencode's summarize returns 200 even then).
+        """
         self._require_idle("compact")
         provider, model_id = model or self.server.model
         self._compacted.clear()
+        self._errored.clear()
+        self._run_error = None
         r = await self.server.http.post(
             f"/session/{self.id}/summarize", json={"providerID": provider, "modelID": model_id}, timeout=timeout)
         r.raise_for_status()
-        await asyncio.wait_for(self._compacted.wait(), timeout)
+        done, pending = await asyncio.wait(
+            [asyncio.ensure_future(self._compacted.wait()), asyncio.ensure_future(self._errored.wait())],
+            timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        for f in pending:
+            f.cancel()
+        if not self._compacted.is_set():
+            error, self._run_error = self._run_error, None
+            if error is None:
+                raise TimeoutError(f"compaction of {self.id} did not finish within {timeout}s")
+            raise RunError(error)
         self.log.write("compact", model=[provider, model_id])
 
     def close(self) -> None:
-        self._unsubscribe()
+        for unsubscribe in self._unsubscribe:
+            unsubscribe()

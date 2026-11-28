@@ -65,3 +65,17 @@ def test_marker_roundtrip(tmp_path):
     )
     assert find_marker_ids("tool output" + format_marker(a) + format_marker(b)) == [a.id, b.id]
     assert a.id.startswith("inj_") and len(a.id) == len("inj_") + 12
+
+
+def test_claim_keep_then_release_or_ack(tmp_path):
+    q = InjectQueue(tmp_path)
+    a = q.enqueue("ses_1", "a")
+    claimed = q.claim_all("ses_1", keep=True)
+    assert [i.id for i in claimed] == [a.id] and q.pending("ses_1") == 0
+
+    q.release("ses_1", claimed)
+    assert q.pending("ses_1") == 1
+
+    claimed = q.claim_all("ses_1", keep=True)
+    q.ack("ses_1", claimed)
+    assert q.pending("ses_1") == 0 and list((tmp_path / "ses_1").iterdir()) == []

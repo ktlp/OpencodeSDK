@@ -60,7 +60,12 @@ class InjectQueue:
         os.replace(tmp, d / f"{name}.json")
         return item
 
-    def claim_all(self, session_id: str) -> list[InjectItem]:
+    def claim_all(self, session_id: str, *, keep: bool = False) -> list[InjectItem]:
+        """Claim every queued item, in queue order.
+
+        keep=False deletes the claimed files immediately. keep=True leaves them as `.claimed`
+        until the caller confirms delivery with ack() or puts them back with release().
+        """
         d = self._dir(session_id)
         if not d.is_dir():
             return []
@@ -74,8 +79,22 @@ class InjectQueue:
             try:
                 items.append(InjectItem(**json.loads(claimed.read_text(encoding="utf-8"))))
             finally:
-                claimed.unlink(missing_ok=True)
+                if not keep:
+                    claimed.unlink(missing_ok=True)
         return items
+
+    def _claimed_path(self, session_id: str, item: InjectItem) -> Path | None:
+        return next(self._dir(session_id).glob(f"*_{item.id}.claimed"), None)
+
+    def ack(self, session_id: str, items: list[InjectItem]) -> None:
+        for item in items:
+            if (p := self._claimed_path(session_id, item)) is not None:
+                p.unlink(missing_ok=True)
+
+    def release(self, session_id: str, items: list[InjectItem]) -> None:
+        for item in items:
+            if (p := self._claimed_path(session_id, item)) is not None:
+                os.replace(p, p.with_suffix(".json"))
 
     def pending(self, session_id: str) -> int:
         d = self._dir(session_id)

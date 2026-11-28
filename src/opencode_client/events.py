@@ -95,7 +95,8 @@ class EventBus:
             log.warning("unparsable event: %.200s", raw)
             return
         session_id = (event.get("properties") or {}).get("sessionID")
-        for handler in list(self._handlers.get(session_id or "*", [])):
+        handlers = self._handlers.get(session_id or "*", []) + self._handlers.get("**", [])
+        for handler in list(handlers):
             await self._call(handler, event)
 
     @staticmethod
