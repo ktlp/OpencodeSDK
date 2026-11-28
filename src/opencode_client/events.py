@@ -1,4 +1,4 @@
-"""Server-sent event stream from opencode's `GET /event`, routed per session."""
+"""Server-sent event stream from OpenCode 2's `GET /api/event`, routed per session."""
 from __future__ import annotations
 
 import asyncio
@@ -30,9 +30,14 @@ def parse_sse(lines: Iterable[str]) -> Iterator[dict]:
 
 
 class EventBus:
-    def __init__(self, client: httpx.AsyncClient, *, reconnect_delay: float = 0.5) -> None:
+    def __init__(
+        self, client: httpx.AsyncClient, *, reconnect_delay: float = 0.5, read_timeout: float | None = 60
+    ) -> None:
+        """read_timeout: a stream quiet for this long is treated as dropped and reconnected (the
+        on-connect callbacks then re-sync state, since events missed while disconnected are gone)."""
         self.client = client
         self.reconnect_delay = reconnect_delay
+        self.read_timeout = read_timeout
         self._handlers: dict[str, list[Handler]] = defaultdict(list)
         self._on_connect: list[Callable[[], Awaitable[None]]] = []
         self._task: asyncio.Task | None = None
@@ -47,8 +52,14 @@ class EventBus:
 
         return unsubscribe
 
-    def add_on_connect(self, cb: Callable[[], Awaitable[None]]) -> None:
+    def add_on_connect(self, cb: Callable[[], Awaitable[None]]) -> Callable[[], None]:
         self._on_connect.append(cb)
+
+        def remove() -> None:
+            if cb in self._on_connect:
+                self._on_connect.remove(cb)
+
+        return remove
 
     async def start(self) -> None:
         if self._task is None:
@@ -66,7 +77,9 @@ class EventBus:
     async def _run(self) -> None:
         while True:
             try:
-                async with self.client.stream("GET", "/event", timeout=None) as resp:
+                async with self.client.stream(
+                    "GET", "/api/event", timeout=httpx.Timeout(10, read=self.read_timeout)
+                ) as resp:
                     resp.raise_for_status()
                     self.connected.set()
                     for cb in list(self._on_connect):
@@ -94,7 +107,8 @@ class EventBus:
         except json.JSONDecodeError:
             log.warning("unparsable event: %.200s", raw)
             return
-        session_id = (event.get("properties") or {}).get("sessionID")
+        data = event.get("data")
+        session_id = data.get("sessionID") if isinstance(data, dict) else None
         handlers = self._handlers.get(session_id or "*", []) + self._handlers.get("**", [])
         for handler in list(handlers):
             await self._call(handler, event)
