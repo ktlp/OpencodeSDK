@@ -6,6 +6,8 @@ import inspect
 import secrets
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 
+import httpx
+
 from .log import SessionLog
 from .model import ModelRef
 from .state import TreeState
@@ -52,6 +54,7 @@ class Session:
         self._run_error: dict | None = None
         self._attempts = 0  # auto-continue rounds since the last user prompt()
         self._inflight: set[str] = set()  # message ids being sent (survive a resync)
+        self._injected: set[str] = set()  # injected ids not yet delivered
         self._tasks: set[asyncio.Task] = set()
         self._unsubscribe = server.bus.subscribe("**", self._on_event)
         self._remove_on_connect = server.bus.add_on_connect(self.resync)
@@ -88,6 +91,24 @@ class Session:
 
     def _on_transition(self, kind: str, payload: dict) -> None:
         """React to state transitions (inject delivery, background jobs)."""
+        if kind == "inbox.delivered":
+            if payload.get("inboxID") in self._injected:
+                self._injected.discard(payload["inboxID"])
+                self.log.write("inject.delivered", id=payload["inboxID"])
+        elif kind == "job.started":
+            self.log.write("background.started", job=payload)
+            if self.on_background is not None:
+                self._spawn(self._call_background(payload))
+        elif kind == "job.ended":
+            self.log.write("background.ended", job=payload)
+
+    async def _call_background(self, job: dict) -> None:
+        try:
+            result = self.on_background(job)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as e:
+            self.log.write("background.callback_error", job_id=job.get("id"), error=repr(e))
 
     async def _notify(self) -> None:
         async with self._cond:
@@ -128,15 +149,26 @@ class Session:
         self._outcome = None
         self._run_error = None
 
-    async def _send(self, text: str, *, wake: bool, msg_id: str | None = None) -> str:
-        """Put a message in the session's inbox (steer: before the next model call)."""
+    async def _send(self, text: str, *, wake: bool, msg_id: str | None = None, attempts: int = 3) -> str:
+        """Put a message in the session's inbox (steer: before the next model call).
+
+        Network errors are retried with the same message id, which the server treats as the same
+        message, so a retry never duplicates it. HTTP error statuses are not retried.
+        """
         msg_id = msg_id or new_message_id()
         self.state.expect(msg_id, wake=wake)
         self._inflight.add(msg_id)
         body = {"id": msg_id, "text": text, "delivery": "steer", "resume": wake}
         try:
-            r = await self.server.http.post(f"/api/session/{self.id}/prompt", json=body)
-            r.raise_for_status()
+            for attempt in range(1, attempts + 1):
+                try:
+                    r = await self.server.http.post(f"/api/session/{self.id}/prompt", json=body)
+                    r.raise_for_status()
+                    return msg_id
+                except httpx.TransportError:
+                    if attempt == attempts:
+                        raise
+                    await asyncio.sleep(0.2 * attempt)
         except BaseException:
             self.state.forget(msg_id)
             raise
@@ -227,6 +259,40 @@ class Session:
             self._spawn(self._drive(before, until, raise_errors=False))
             return None
         return await self._drive(before, until, raise_errors=True)
+
+    async def inject(self, text: str, *, wake: bool = False) -> str:
+        """Put outside information in front of the model; returns its message id.
+
+        Running: delivered after the current tool, before the model's next call.
+        Idle with background work: waits in the inbox and is delivered when the background
+        result wakes the session. Fully idle: seen on the next run, or now with wake=True.
+        """
+        if not text or not text.strip():
+            raise ValueError("injected text must not be empty")
+        msg_id = new_message_id()
+        start_run = wake and self.state.idle
+        if start_run:
+            self.state.expect(msg_id, wake=True)  # look busy before the first await
+        self._injected.add(msg_id)
+        self.log.write("inject.queued", id=msg_id, text=text, wake=wake)
+        try:
+            before = {m.get("id") for m in await self.messages()} if start_run else set()
+            if start_run:
+                self._reset_run()
+            await self._send(text, wake=wake, msg_id=msg_id)
+        except BaseException as e:
+            self.state.forget(msg_id)
+            self._injected.discard(msg_id)
+            self.log.write("inject.failed", id=msg_id, error=repr(e))
+            await self._notify()
+            raise
+        if start_run:
+            self._spawn(self._drive(before, "tree", raise_errors=False))
+        return msg_id
+
+    def background_jobs(self) -> list[dict]:
+        """Running background jobs of this session tree (subagents, shells, ...)."""
+        return list(self.state.jobs.values())
 
     def _require_idle(self, action: str) -> None:
         if not self.state.idle:

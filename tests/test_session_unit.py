@@ -8,7 +8,7 @@ from opencode_client.events import EventBus
 from opencode_client.server import OpencodeServer
 from opencode_client.session import RunError, SessionBusyError
 
-from .fakes import ASSISTANT, SID, FakeServer, ev, feed, job, kinds, make_session, run_events, until
+from .fakes import ASSISTANT, SID, FakeServer, ev, feed, job, kinds, make_session, run_events, settle, until
 
 PROMPT = f"/api/session/{SID}/prompt"
 
@@ -155,3 +155,73 @@ async def test_server_session_sets_model_and_uses_basic_auth(tmp_path):
     assert all(h["authorization"].startswith("Basic ") for h in srv.headers)
     job_params = [p for m, p, _ in srv.requests if p == "/api/experimental/job"]
     assert job_params  # resync ran
+
+
+# ---- inject and background (Task 5) ---------------------------------------
+
+async def test_inject_while_running_steers_without_resume(fake):
+    srv, _, session = fake
+    await feed(session, ev("session.execution.started"))
+    mid = await session.inject("price is 42")
+    [body] = srv.posts(PROMPT)
+    assert body == {"id": mid, "text": "price is 42", "delivery": "steer", "resume": False}
+    delivered = ev("session.inbox.delivered", inboxID=mid)
+    await feed(session, ev("session.inbox.enqueued", inboxID=mid), delivered, delivered)
+    records = [r for r in session.log.read() if r["kind"].startswith("inject.")]
+    assert [(r["kind"], r["id"]) for r in records] == [("inject.queued", mid), ("inject.delivered", mid)]
+
+
+async def test_inject_wake_when_idle_starts_tracked_run(fake):
+    srv, _, session = fake
+    mid = await session.inject("go", wake=True)
+    assert srv.posts(PROMPT)[-1]["resume"] is True
+    assert not session.idle
+    srv.messages = [ASSISTANT("msg_a", "went")]
+    await feed(session, *run_events(mid))
+    await settle(session)
+    [turn] = [r for r in session.log.read() if r["kind"] == "turn"]
+    assert turn["text"] == "went"
+
+
+@pytest.mark.parametrize("text", ["", "  \n"])
+async def test_inject_rejects_empty_text(fake, text):
+    srv, _, session = fake
+    with pytest.raises(ValueError):
+        await session.inject(text)
+    assert srv.posts(PROMPT) == []
+
+
+async def test_send_retries_with_same_id(fake):
+    srv, _, session = fake
+    srv.raise_posts[PROMPT] = [httpx.ConnectError("down"), httpx.ConnectError("down")]
+    mid = await session.inject("x")
+    bodies = srv.posts(PROMPT)
+    assert len(bodies) == 3 and {b["id"] for b in bodies} == {mid}
+
+
+async def test_failed_inject_does_not_leave_session_busy(fake):
+    srv, _, session = fake
+    srv.raise_posts[PROMPT] = [httpx.ConnectError("down")] * 3
+    with pytest.raises(httpx.ConnectError):
+        await session.inject("x", wake=True)
+    assert session.idle and session._tasks == set()
+    assert "inject.failed" in kinds(session)
+
+
+async def test_on_background_called_with_job_and_errors_logged(tmp_path):
+    seen = []
+    _, _, session = make_session(tmp_path / "a", on_background=seen.append)
+    await feed(session, job("running"))
+    await settle(session)
+    info = job("running")["data"]["info"]
+    assert seen == [info] and session.background_jobs() == [info]
+    await feed(session, job("completed"))
+    assert session.background_jobs() == [] and kinds(session).count("background.ended") == 1
+
+    def boom(j):
+        raise RuntimeError("callback bug")
+
+    _, _, other = make_session(tmp_path / "b", on_background=boom)
+    await feed(other, job("running"))
+    await settle(other)
+    assert "background.callback_error" in kinds(other)
