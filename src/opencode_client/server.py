@@ -8,11 +8,15 @@ import socket
 import tempfile
 from importlib import resources
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 
 from .events import EventBus
 from .queue import InjectQueue
+
+if TYPE_CHECKING:
+    from .session import Session
 
 DEFAULT_MODEL = ("opencode", "big-pickle")
 
@@ -101,6 +105,18 @@ class OpencodeServer:
         await server.bus.start()
         await asyncio.wait_for(server.bus.connected.wait(), 10)
         return server
+
+    async def session(self, session_id: str | None = None, *, on_permission=None) -> "Session":
+        """Open an existing session, or create a new one when session_id is None."""
+        from .session import Session
+
+        if session_id is None:
+            r = await self.http.post("/session", json={})
+            r.raise_for_status()
+            session_id = r.json()["id"]
+        session = Session(self, session_id, on_permission=on_permission)
+        await session.sync_status()
+        return session
 
     async def _wait_healthy(self, timeout: float) -> None:
         loop = asyncio.get_running_loop()
