@@ -1,0 +1,22 @@
+[project]
+name = "opencode-client"
+version = "0.1.0"
+description = "Async Python client for an opencode server: prompt, log, inject, fork, compact."
+requires-python = ">=3.12"
+dependencies = ["httpx>=0.27"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/opencode_client"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["integration: needs opencode + network"]
+testpaths = ["tests"]
