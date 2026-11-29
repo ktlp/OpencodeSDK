@@ -78,6 +78,9 @@ class Session:
         self._buffer: list[dict] | None = None  # events held back while a resync snapshot is taken
         self._resync_lock = asyncio.Lock()
         self._fatal: BaseException | None = None  # closed / server gone: fail every waiter
+        self._run_starts = 0  # root execution.started events seen (tells a new run from the one interrupted)
+        self._resume_expected = False  # we sent interrupt?resume=true: the next interruption is not an outcome
+        self.interrupt_grace = 2.0  # seconds a waking inbox item may wait after an interrupt before it counts as quiet
         server._sessions.add(self)
         self._unsubscribe = server.bus.subscribe("**", self._on_event)
         self._remove_on_connect = server.bus.add_on_connect(self.resync)
@@ -109,6 +112,13 @@ class Session:
         if data.get("sessionID") != self.id:
             return
         etype = event.get("type")
+        if etype == "session.execution.started":
+            self._run_starts += 1
+        if self._resume_expected and etype == "session.step.failed" and (data.get("error") or {}).get("type") == "aborted":
+            return  # the step our interrupt-and-redirect cut short
+        if self._resume_expected and etype == "session.execution.interrupted":
+            self._resume_expected = False  # it resumes with the redirect: the run goes on
+            return
         if etype in ("session.step.failed", "session.execution.failed"):
             if self._run_error is None and data.get("error"):
                 self._run_error = data["error"]  # keep the first (root-cause) error of the run
@@ -364,11 +374,13 @@ class Session:
         wait: bool = True,
         until: Until = "tree",
         timeout: float | None = None,
+        interrupt_on_timeout: bool = False,
     ) -> Turn | None:
         """Send a user message and (by default) wait until the session and its background work finish.
 
         Raises SessionBusyError while not idle: mid-run input goes through inject(); TimeoutError
-        after `timeout` seconds (the run keeps going on the server); SessionClosedError or
+        after `timeout` seconds (the run keeps going on the server, unless interrupt_on_timeout=True:
+        then it and its background work are interrupted first, leaving the session usable); SessionClosedError or
         ServerExitedError if the session is closed or the server process dies meanwhile.
         """
         if self._fatal is not None:
@@ -403,26 +415,35 @@ class Session:
         try:
             return await asyncio.wait_for(self._drive(before, until, raise_errors=True, run_id=msg_id), timeout)
         except (TimeoutError, asyncio.CancelledError) as e:
-            # the run goes on in opencode, but nobody waits for it: end its trace
+            if isinstance(e, TimeoutError) and interrupt_on_timeout:
+                try:
+                    await self.interrupt()
+                except Exception as ie:
+                    self.log.write("interrupt.failed", error=repr(ie))
+            # otherwise the run goes on in opencode, but nobody waits for it: end its trace
             self.log.write("turn", run_id=msg_id,
                            error={"type": "client.timeout"} if isinstance(e, TimeoutError) else _client_error(e))
             raise
 
-    async def inject(self, text: str, *, wake: bool = False) -> str:
+    async def inject(self, text: str, *, wake: bool = False, interrupt: bool = False) -> str:
         """Put outside information in front of the model; returns its message id.
 
         Running: delivered after the current tool, before the model's next call.
         Idle with background work: waits in the inbox and is delivered when the background
         result wakes the session. Fully idle: seen on the next run, or now with wake=True.
+        interrupt=True: act on it now. A running tool is cut short (interrupt with resume) and the
+        run continues with this text; otherwise it is wake=True.
         """
         if not text or not text.strip():
             raise ValueError("injected text must not be empty")
         msg_id = new_message_id()
+        wake = wake or interrupt
+        redirect = interrupt and self.state.running
         start_run = wake and self.state.idle
         if start_run:
             self.state.expect(msg_id, wake=True)  # look busy before the first await
         self._injected.add(msg_id)
-        self.log.write("inject.queued", id=msg_id, text=text, wake=wake)
+        self.log.write("inject.queued", id=msg_id, text=text, wake=wake, **({"interrupt": True} if interrupt else {}))
         started = False
         try:
             before = {m.get("id") for m in await self.messages()} if start_run else set()
@@ -441,7 +462,79 @@ class Session:
             raise
         if start_run:
             self._spawn(self._drive(before, "tree", raise_errors=False, run_id=msg_id))
+        if redirect:
+            self._resume_expected = True  # set before the request: the event can beat the response
+            try:
+                r = await self.server.http.post(f"/api/session/{self.id}/interrupt", params={"resume": "true"})
+                r.raise_for_status()
+                if not self._interrupted(r):
+                    self._resume_expected = False  # nothing was running any more: no interruption to ignore
+            except BaseException as e:
+                self._resume_expected = False
+                self.log.write("interrupt.failed", error=repr(e))
+                raise
         return msg_id
+
+    @staticmethod
+    def _interrupted(response: httpx.Response) -> bool:
+        body = response.json() if response.content else {}
+        body = body.get("data", body) if isinstance(body, dict) else {}
+        return bool(isinstance(body, dict) and body.get("interrupted"))
+
+    async def interrupt(self, *, cancel_background: bool = True, timeout: float | None = 30) -> bool:
+        """Stop now: interrupt the running agent (its running tool is killed) and, by default, cancel
+        the tree's background jobs; wait until the session is usable. The session keeps its history.
+
+        Returns whether anything was stopped. A prompt() waiting on the run raises
+        RunError(session.interrupted). Cancelled subagents report back to the parent, which wakes
+        up; such runs are interrupted too. cancel_background=False stops only the root's agent.
+        Raises TimeoutError if the server has not stopped after `timeout` seconds.
+        """
+        if self._fatal is not None:
+            raise self._fatal
+        state = self.state
+        jobs = lambda: [j for j in state.jobs if cancel_background]  # noqa: E731
+        if not state.running and not state.pending and not jobs():
+            return False
+        self.log.write("interrupt", cancel_background=cancel_background, running=state.running,
+                       jobs=sorted(jobs()))
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        stopped, cancelled, interrupted_run = False, set(), -1
+
+        def remaining() -> float | None:
+            return None if deadline is None else max(0.0, deadline - loop.time())
+
+        def actionable() -> bool:
+            return (state.running and self._run_starts != interrupted_run) or bool(set(jobs()) - cancelled)
+
+        while True:
+            for jid in [j for j in jobs() if j not in cancelled]:
+                cancelled.add(jid)
+                r = await self.server.http.post(f"/api/experimental/job/{jid}/cancel")
+                if r.status_code < 400:
+                    stopped = True
+            if state.running and self._run_starts != interrupted_run:
+                interrupted_run = self._run_starts
+                r = await self.server.http.post(f"/api/session/{self.id}/interrupt")
+                r.raise_for_status()
+                stopped = self._interrupted(r) or stopped
+            if not state.running and not jobs():
+                if not state.pending:
+                    break
+                # a waking item is waiting: a run may be about to start (interrupt it), or it stays put
+                try:
+                    grace = self.interrupt_grace if deadline is None else min(self.interrupt_grace, remaining())
+                    await self._wait(lambda: state.running or not state.pending or bool(jobs()), grace)
+                except TimeoutError:
+                    if deadline is not None and remaining() <= 0:
+                        raise
+                    state.quiet |= state.pending  # interrupted without resume: these no longer wake it
+                    state.pending.clear()
+                continue
+            await self._wait(lambda: actionable() or (not state.running and not jobs()), remaining())
+        await self._notify()
+        return stopped
 
     def background_jobs(self) -> list[dict]:
         """Running background jobs of this session tree (subagents, shells, ...)."""

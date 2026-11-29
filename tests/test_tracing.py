@@ -317,3 +317,10 @@ def test_turn_ends_running_subagent_as_unfinished():
     fb, tb = build()
     feed(tb, run_started(), *subagent_launch(), job_rec("running"), rec("turn", text="", completed=True))
     assert fb.named("subagent: bg")[0]["error"] == "unfinished"
+
+
+def test_interrupt_is_a_marker_on_the_run():
+    fb, tb = build()
+    feed(tb, run_started(), rec("interrupt", cancel_background=True, jobs=["job_1"]))
+    [event] = fb.named("prompt")[0]["events"]
+    assert event["name"] == "interrupt" and event["attributes"]["jobs"] == ["job_1"]

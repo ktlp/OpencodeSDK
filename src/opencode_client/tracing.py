@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any, Protocol
 
 _MS = 1_000_000
-_MARKERS = ("inject.queued", "inject.delivered", "auto_continue")
+_MARKERS = ("inject.queued", "inject.delivered", "auto_continue", "interrupt")
 
 
 class SpanBackend(Protocol):

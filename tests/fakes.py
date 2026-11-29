@@ -29,12 +29,15 @@ class FakeServer:
         self.inbox: list[dict] = []
         self.permissions: dict[str, list[dict]] = {}  # session id -> pending permission requests
         self.gates: dict[tuple[str, str], asyncio.Event] = {}  # (method, path) held until the event is set
+        self.params: list[tuple[str, dict]] = []  # (path, query params) of every request
+        self.interrupt_result = True  # what POST /interrupt answers
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         await asyncio.sleep(0.005)  # behave like real I/O: yield to the event loop
         body = json.loads(request.content) if request.content else None
         method, path = request.method, request.url.path
         self.requests.append((method, path, body))
+        self.params.append((path, dict(request.url.params)))
         self.headers.append(request.headers)
         if (gate := self.gates.get((method, path))) is not None:
             await gate.wait()
@@ -50,6 +53,10 @@ class FakeServer:
             return httpx.Response(204)
         if method == "POST" and path.endswith("/prompt"):
             return httpx.Response(200, json={"data": {"id": body["id"], "type": "user"}})
+        if method == "POST" and path.endswith("/interrupt"):
+            return httpx.Response(200, json={"interrupted": self.interrupt_result})  # not wrapped, like 2.4.2
+        if method == "POST" and path.endswith("/cancel"):
+            return httpx.Response(204)
         if method == "POST" and path.endswith("/fork"):
             return httpx.Response(200, json={"data": {"id": "ses_fork"}})
         if method == "GET" and path.endswith("/message"):
@@ -70,6 +77,9 @@ class FakeServer:
         start = int(request.url.params.get("cursor") or 0)
         page = self.messages[start:start + self.page_size]
         return httpx.Response(200, json={"data": page, "cursor": {"next": str(start + self.page_size)}})
+
+    def query(self, path: str) -> list[dict]:
+        return [q for p, q in self.params if p == path]
 
     def posts(self, path: str) -> list[dict | None]:
         return [b for m, p, b in self.requests if m == "POST" and p == path]
@@ -133,9 +143,10 @@ def make_session(tmp_path, fake: FakeServer | None = None, tracer=None, **sessio
 async def start_prompt(srv: FakeServer, session: Session, text: str = "hi", **kwargs):
     """Start session.prompt() in a task; return (task, id of the message it sent)."""
     path = f"/api/session/{session.id}/prompt"
+    sent = len(srv.posts(path))
     task = asyncio.create_task(session.prompt(text, **kwargs))
-    await until(lambda: srv.posts(path) or task.done())
-    return task, srv.posts(path)[-1]["id"] if srv.posts(path) else None
+    await until(lambda: len(srv.posts(path)) > sent or task.done())
+    return task, srv.posts(path)[-1]["id"] if len(srv.posts(path)) > sent else None
 
 
 def kinds(session: Session) -> list[str]:
