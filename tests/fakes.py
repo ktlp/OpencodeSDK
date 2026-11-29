@@ -122,11 +122,20 @@ async def settle(session: Session) -> None:
         await asyncio.gather(*session._tasks, return_exceptions=True)
 
 
-def make_session(tmp_path, fake: FakeServer | None = None, **session_kwargs):
+def make_session(tmp_path, fake: FakeServer | None = None, tracer=None, **session_kwargs):
     fake = fake or FakeServer()
     http = httpx.AsyncClient(base_url="http://fake", transport=httpx.MockTransport(fake))
-    server = OpencodeServer(http, EventBus(http), directory=tmp_path, log_dir=tmp_path / "logs", model="openai/m")
+    server = OpencodeServer(http, EventBus(http), directory=tmp_path, log_dir=tmp_path / "logs", model="openai/m",
+                            tracer=tracer)
     return fake, server, Session(server, SID, **session_kwargs)
+
+
+async def start_prompt(srv: FakeServer, session: Session, text: str = "hi", **kwargs):
+    """Start session.prompt() in a task; return (task, id of the message it sent)."""
+    path = f"/api/session/{session.id}/prompt"
+    task = asyncio.create_task(session.prompt(text, **kwargs))
+    await until(lambda: srv.posts(path) or task.done())
+    return task, srv.posts(path)[-1]["id"] if srv.posts(path) else None
 
 
 def kinds(session: Session) -> list[str]:

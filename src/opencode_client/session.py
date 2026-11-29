@@ -11,6 +11,7 @@ import httpx
 from .log import SessionLog
 from .model import ModelRef
 from .state import TreeState
+from .tracing import TraceBuilder
 from .turn import RunError, Turn
 
 if TYPE_CHECKING:
@@ -59,7 +60,9 @@ class Session:
         self.on_permission = on_permission
         self.on_background = on_background
         self.auto_continue = auto_continue
-        self.log = SessionLog(server.log_dir / f"{session_id}.jsonl")
+        self.tracer = TraceBuilder(session_id, server.tracer) if server.tracer is not None else None
+        self.log = SessionLog(server.log_dir / f"{session_id}.jsonl",
+                              sink=self.tracer.record if self.tracer is not None else None)
         self.state = TreeState(session_id)
         self._cond = asyncio.Condition()
         self._outcome: str | None = None  # "failed" | "interrupted" for the current run

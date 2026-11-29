@@ -8,7 +8,8 @@ from opencode_client.events import EventBus
 from opencode_client.server import OpencodeServer
 from opencode_client.session import RunError, SessionBusyError
 
-from .fakes import ASSISTANT, SID, FakeServer, ev, feed, job, kinds, make_session, run_events, settle, until
+from .fakes import (ASSISTANT, SID, FakeServer, ev, feed, job, kinds, make_session, run_events, settle,
+                    start_prompt, until)
 
 PROMPT = f"/api/session/{SID}/prompt"
 
@@ -16,12 +17,6 @@ PROMPT = f"/api/session/{SID}/prompt"
 @pytest.fixture
 def fake(tmp_path):
     return make_session(tmp_path)
-
-
-async def start_prompt(srv, session, text="hi", **kwargs):
-    task = asyncio.create_task(session.prompt(text, **kwargs))
-    await until(lambda: srv.posts(PROMPT) or task.done())
-    return task, srv.posts(PROMPT)[-1]["id"] if srv.posts(PROMPT) else None
 
 
 async def test_prompt_sends_steer_with_client_id_and_returns_turn(fake):

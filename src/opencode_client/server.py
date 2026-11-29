@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import secrets
 import socket
@@ -17,8 +18,10 @@ from .model import ModelRef
 if TYPE_CHECKING:
     from .autocontinue import AutoContinue
     from .session import BackgroundCallback, PermissionCallback, Session
+    from .tracing import SpanBackend
 
 AUTH_USER = "opencode"
+_logger = logging.getLogger(__name__)
 
 
 def _free_port() -> int:
@@ -38,6 +41,7 @@ class OpencodeServer:
         model: "str | ModelRef | None" = None,
         proc: asyncio.subprocess.Process | None = None,
         password: str | None = None,
+        tracer: "SpanBackend | None" = None,
     ) -> None:
         self.http = http
         self.url = str(http.base_url)
@@ -47,6 +51,7 @@ class OpencodeServer:
         self.model = ModelRef.parse(model) if model else None
         self.proc = proc
         self.password = password
+        self.tracer = tracer  # every session of this server is traced when set
         self._server_log: IO[bytes] | None = None
         self._sessions: "weakref.WeakSet[Session]" = weakref.WeakSet()
         self._watcher: asyncio.Task | None = None
@@ -63,6 +68,7 @@ class OpencodeServer:
         model: "str | ModelRef | None" = None,
         startup_timeout: float = 30,
         http_timeout: float = 30,
+        tracer: "SpanBackend | None" = None,
     ) -> "OpencodeServer":
         """Spawn `opencode serve` in `directory`; its output goes to <log_dir>/opencode-server.log."""
         port = port or _free_port()
@@ -82,7 +88,7 @@ class OpencodeServer:
             raise
         http = httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", auth=(AUTH_USER, password), timeout=http_timeout)
         server = cls(http, EventBus(http), directory=directory, log_dir=log_dir, model=model, proc=proc,
-                     password=password)
+                     password=password, tracer=tracer)
         server._server_log = server_log
         try:
             await server._wait_healthy(startup_timeout)
@@ -117,10 +123,12 @@ class OpencodeServer:
         log_dir: Path = Path("logs"),
         model: "str | ModelRef | None" = None,
         http_timeout: float = 30,
+        tracer: "SpanBackend | None" = None,
     ) -> "OpencodeServer":
         """Attach to a server you started yourself (with OPENCODE_SERVER_PASSWORD=<password>)."""
         http = httpx.AsyncClient(base_url=url, auth=(AUTH_USER, password), timeout=http_timeout)
-        server = cls(http, EventBus(http), directory=directory, log_dir=log_dir, model=model, password=password)
+        server = cls(http, EventBus(http), directory=directory, log_dir=log_dir, model=model, password=password,
+                     tracer=tracer)
         try:
             await server._wait_healthy(10)
             await server.bus.start()
@@ -176,6 +184,11 @@ class OpencodeServer:
         self._closing = True
         for session in list(self._sessions):
             session.close()
+        if self.tracer is not None:
+            try:
+                await asyncio.to_thread(self.tracer.flush)
+            except Exception:
+                _logger.warning("flushing the tracer failed", exc_info=True)
         if self._watcher is not None:
             self._watcher.cancel()
         await self.bus.stop()
