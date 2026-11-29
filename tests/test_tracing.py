@@ -171,3 +171,96 @@ def test_repeated_start_events_do_not_duplicate_spans():
     fb, tb = build()
     feed(tb, run_started(), step_started(), step_started(), *tool_events(), *tool_events())
     assert len(fb.named("gpt-x")) == 1 and len(fb.named("shell")) == 1
+
+
+# ---- subagents (Task 3) -------------------------------------------------------
+def subagent_launch(call="c1", child="ses_child", prompt="do it", mid="m1"):
+    """The parent's step with a `subagent` tool call that launches `child`."""
+    return [step_started(mid=mid),
+            *tool_events(call=call, mid=mid, name="subagent",
+                         input={"agent": "general", "description": "bg", "prompt": prompt}),
+            erec("session.tool.progress", created=1650, assistantMessageID=mid, id=call,
+                 metadata={"sessionID": child, "status": "running"}),
+            tool_success(call=call, mid=mid)]
+
+
+def job_rec(status, jid="job_1", child="ses_child", sid=SID, started=2000, completed=None, kind="subagent"):
+    info = {"kind": kind, "id": jid, "sessionID": sid, "status": status,
+            "time": {"started": started, **({"completed": completed} if completed else {})},
+            "childSessionID": child, "agent": "general", "description": "bg"}
+    return rec("event", event={"id": "evt_j", "type": "experimental.job.updated", "created": completed or started,
+                               "data": {"info": info}})
+
+
+def child_step(child="ses_child", mid="m_c", text="built"):
+    return [step_started(mid=mid, sid=child, started=2100),
+            erec("session.text.ended", child, created=2200, assistantMessageID=mid, ordinal=0, text=text),
+            step_ended(mid=mid, sid=child, created=2300)]
+
+
+def test_subagent_job_is_an_agent_span_with_its_steps():
+    fb, tb = build()
+    feed(tb, run_started(), *subagent_launch(), job_rec("running"), *child_step(),
+         job_rec("completed", completed=2400))
+    [run], [sub] = fb.named("prompt"), fb.named("subagent: bg")
+    assert sub["type"] == "AGENT" and sub["parent"] == run["id"] and sub["start"] == 2000 * MS
+    assert sub["inputs"] == {"agent": "general", "prompt": "do it"}
+    assert sub["attributes"]["opencode.child_session"] == "ses_child"
+    assert sub["attributes"]["opencode.job_id"] == "job_1" and sub["attributes"]["opencode.agent"] == "general"
+    assert sub["outputs"] == {"text": "built"} and sub["error"] is None and sub["end"] == 2400 * MS
+    child_steps = [s for s in fb.spans if s["type"] == "LLM" and s["parent"] == sub["id"]]
+    assert len(child_steps) == 1 and "mlflow.chat.tokenUsage" in child_steps[0]["attributes"]
+
+
+def test_subagent_tool_call_carries_child_session():
+    fb, tb = build()
+    feed(tb, run_started(), *subagent_launch())
+    [step], [tool] = fb.named("gpt-x"), fb.named("subagent")
+    assert tool["attributes"]["opencode.child_session"] == "ses_child" and tool["parent"] == step["id"]
+
+
+def test_follow_up_round_is_a_second_span():
+    fb, tb = build()
+    feed(tb, run_started(), *subagent_launch(), job_rec("running"), job_rec("completed", completed=2400),
+         job_rec("running", jid="job_2", started=2500), job_rec("completed", jid="job_2", completed=2600))
+    subs = fb.named("subagent: bg")
+    assert [s["attributes"]["opencode.job_id"] for s in subs] == ["job_1", "job_2"]
+    assert {s["attributes"]["opencode.child_session"] for s in subs} == {"ses_child"}
+    assert all(s["end"] and s["error"] is None for s in subs)
+
+
+def test_nested_subagent_nests_under_its_parent_subagent():
+    fb, tb = build()
+    feed(tb, run_started(), *subagent_launch(), job_rec("running"),
+         job_rec("running", jid="job_2", sid="ses_child", child="ses_grand", started=2100),
+         *child_step(child="ses_grand", mid="m_g"))
+    outer, inner = fb.named("subagent: bg")
+    assert inner["parent"] == outer["id"]
+    [grand_step] = [s for s in fb.spans if s["type"] == "LLM" and s["parent"] == inner["id"]]
+    assert grand_step["end"]
+
+
+def test_failed_subagent_is_error_but_run_is_not():
+    fb, tb = build()
+    feed(tb, run_started(), *subagent_launch(), job_rec("running"), job_rec("failed", completed=2400),
+         rec("turn", text="it failed", completed=True))
+    assert fb.named("subagent: bg")[0]["error"] == "subagent failed"
+    assert fb.named("prompt")[0]["error"] is None
+
+
+def test_unknown_job_end_is_ignored():
+    fb, tb = build()
+    feed(tb, run_started(), job_rec("completed", jid="job_9", completed=2400), rec("turn", text="", completed=True))
+    assert [s["name"] for s in fb.spans] == ["prompt"]
+
+
+def test_shell_jobs_are_ignored():
+    fb, tb = build()
+    feed(tb, run_started(), job_rec("running", kind="shell"), job_rec("completed", kind="shell", completed=2400))
+    assert [s["name"] for s in fb.spans] == ["prompt"]
+
+
+def test_turn_ends_running_subagent_as_unfinished():
+    fb, tb = build()
+    feed(tb, run_started(), *subagent_launch(), job_rec("running"), rec("turn", text="", completed=True))
+    assert fb.named("subagent: bg")[0]["error"] == "unfinished"

@@ -152,6 +152,39 @@ class TraceBuilder:
                 self._end(step["span"], ns, error=_error_text(data.get("error")))
         elif etype.startswith("session.tool."):
             self._on_tool(etype, data, sid, mid, ns)
+        elif etype == "experimental.job.updated":
+            self._on_job(data.get("info") or {}, ns)
+
+    def _on_job(self, info: dict, ns: int) -> None:
+        """Subagent jobs: one AGENT span per job (a follow-up round is a new job on the same child)."""
+        jid, child = info.get("id"), info.get("childSessionID")
+        if info.get("kind") != "subagent" or not jid:
+            return
+        times = info.get("time") or {}
+        if info.get("status") == "running":
+            if jid in self._jobs:
+                return
+            started = times.get("started")
+            start_ns = int(started) * _MS if isinstance(started, (int, float)) else ns
+            launch = self._launch.get(child) or {"agent": info.get("agent")}
+            span = self._start(f"subagent: {info.get('description') or info.get('agent') or child}", "AGENT",
+                               self._parent_for(info.get("sessionID")), start_ns, inputs=launch,
+                               attributes={"opencode.child_session": child, "opencode.job_id": jid,
+                                           "opencode.agent": info.get("agent")})
+            self._jobs[jid] = {"span": span, "child": child}
+            if child:
+                self._child_span[child] = span
+            return
+        job = self._jobs.pop(jid, None)
+        if job is None:
+            return
+        if self._child_span.get(job["child"]) is job["span"]:
+            del self._child_span[job["child"]]
+        completed = times.get("completed")
+        end_ns = int(completed) * _MS if isinstance(completed, (int, float)) else ns
+        status = info.get("status")
+        self._end(job["span"], end_ns, outputs={"text": self._last_text.get(job["child"], "")},
+                  error=None if status == "completed" else f"subagent {status}")
 
     def _step_started(self, data: dict, sid: str | None, mid: str | None, ns: int) -> None:
         if not mid or mid in self._steps:
