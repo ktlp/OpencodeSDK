@@ -131,3 +131,50 @@ def make_session(tmp_path, fake: FakeServer | None = None, **session_kwargs):
 
 def kinds(session: Session) -> list[str]:
     return [r["kind"] for r in session.log.read()]
+
+
+# ---- tracing ----------------------------------------------------------------
+TS = "2026-11-29T10:00:00+00:00"
+
+
+class FakeBackend:
+    """In-memory SpanBackend: spans are dicts; `ended` lists span ids in end order."""
+
+    def __init__(self) -> None:
+        self.spans: list[dict] = []
+        self.ended: list[str] = []
+        self.flushed = 0
+
+    def start_span(self, name, *, span_type, parent, start_ns, inputs=None, attributes=None, metadata=None,
+                   tags=None):
+        span = {"id": f"span_{len(self.spans)}", "name": name, "type": span_type,
+                "parent": parent["id"] if parent is not None else None, "start": start_ns, "inputs": inputs,
+                "attributes": dict(attributes or {}), "metadata": metadata, "tags": tags, "end": None,
+                "outputs": None, "error": None, "events": []}
+        self.spans.append(span)
+        return span
+
+    def end_span(self, span, *, end_ns, outputs=None, attributes=None, error=None):
+        assert span["end"] is None, f"span {span['name']} ended twice"
+        span.update(end=end_ns, outputs=outputs, error=error)
+        span["attributes"].update(attributes or {})
+        self.ended.append(span["id"])
+
+    def add_event(self, span, name, *, time_ns, attributes):
+        span["events"].append({"name": name, "time": time_ns, "attributes": attributes})
+
+    def flush(self):
+        self.flushed += 1
+
+    def named(self, name: str) -> list[dict]:
+        return [s for s in self.spans if s["name"] == name]
+
+
+def rec(kind: str, ts: str = TS, **fields) -> dict:
+    """A client log record (as SessionLog.write produces)."""
+    return {"ts": ts, "kind": kind, **fields}
+
+
+def erec(type_: str, sid: str = SID, created: int = 1000, **data) -> dict:
+    """An `event` log record wrapping an OpenCode event with its `created` time (ms)."""
+    return rec("event", event={**ev(type_, sid, **data), "created": created})
