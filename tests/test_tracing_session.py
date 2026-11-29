@@ -1,5 +1,6 @@
 """Sessions of a server with a tracer feed their records to a TraceBuilder (fake backend)."""
 import asyncio
+import time
 
 from opencode_client.session import Session
 
@@ -51,3 +52,16 @@ async def test_close_flushes_tracer(tmp_path):
 def test_untraced_session_has_no_tracer(tmp_path):
     _, _, session = make_session(tmp_path)
     assert session.tracer is None
+
+
+async def test_close_does_not_wait_long_for_a_stuck_flush(tmp_path):
+    class Stuck(FakeBackend):
+        def flush(self):
+            time.sleep(2)
+
+    _, server, _ = make_session(tmp_path, tracer=Stuck())
+    server.flush_timeout = 0.2
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    await server.close()
+    assert loop.time() - start < 1

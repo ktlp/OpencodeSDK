@@ -132,11 +132,64 @@ def test_closed_ends_everything_with_reason():
     assert len(fb.ended) == 2
 
 
-def test_new_run_supersedes_an_open_one():
+def test_new_run_without_id_supersedes_an_open_one():
     fb, tb = build()
-    feed(tb, run_started(id="a"), run_started(id="b"))
+    feed(tb, run_started(id=None), run_started(id=None))
     first, second = fb.named("prompt")
     assert first["error"] == "superseded" and second["end"] is None
+
+
+# ---- final-review fixes -------------------------------------------------------
+def test_late_turn_ends_its_own_run_not_the_next_one():
+    fb, tb = build()
+    feed(tb, run_started(id="a"), run_started(origin="compact", text=None, id="b"),
+         rec("turn", run_id="a", text="hello", completed=True), rec("compact", run_id="b", text="summary", tokens={}))
+    [prompt], [compact] = fb.named("prompt"), fb.named("compact")
+    assert prompt["error"] is None and prompt["outputs"] == {"text": "hello", "completed": True}
+    assert compact["error"] is None and compact["outputs"]["text"] == "summary"
+
+
+def test_ending_record_for_another_run_is_ignored():
+    fb, tb = build()
+    feed(tb, run_started(id="a"), rec("turn", run_id="zzz", text="stale", completed=True))
+    assert fb.named("prompt")[0]["end"] is None
+
+
+def test_closed_ends_runs_still_waiting_for_their_turn():
+    fb, tb = build()
+    feed(tb, run_started(id="a"), run_started(id="b"), rec("closed", reason="session closed"))
+    assert [r["error"] for r in fb.named("prompt")] == ["session closed", "session closed"]
+
+
+def test_backend_error_while_ending_does_not_break_later_runs():
+    class Flaky(FakeBackend):
+        fail = True
+
+        def end_span(self, span, **kw):
+            if self.fail:
+                self.fail = False
+                raise ConnectionError("mlflow blip")
+            super().end_span(span, **kw)
+
+    fb = Flaky()
+    tb = TraceBuilder(SID, fb)
+    feed(tb, run_started(id="a"), step_started())
+    try:
+        tb.record(rec("turn", run_id="a", text="x", completed=True))
+    except ConnectionError:
+        pass
+    feed(tb, run_started(id="b"), rec("turn", run_id="b", text="second", completed=True))
+    first, second = fb.named("prompt")
+    assert first["outputs"] == {"text": "x", "completed": True} and first["error"] is None  # outcome kept
+    assert second["end"] and second["outputs"]["text"] == "second" and second["error"] is None
+
+
+def test_input_tokens_include_cache_reads_and_writes():
+    fb, tb = build()
+    feed(tb, run_started(), step_started(),
+         step_ended(tokens={"input": 10, "output": 5, "reasoning": 0, "cache": {"read": 100, "write": 7}}))
+    usage = fb.named("gpt-x")[0]["attributes"]["mlflow.chat.tokenUsage"]
+    assert usage == {"input_tokens": 117, "output_tokens": 5, "total_tokens": 122}
 
 
 def test_compact_run():

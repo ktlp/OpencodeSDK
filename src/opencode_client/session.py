@@ -40,6 +40,8 @@ def new_message_id() -> str:
 
 
 def _client_error(e: BaseException) -> dict:
+    if isinstance(e, asyncio.CancelledError):
+        return {"type": "client.cancelled"}
     return {"type": "client.error", "message": repr(e)}
 
 
@@ -274,7 +276,7 @@ class Session:
             self._inflight.pop(msg_id, None)
         return msg_id
 
-    async def _drive(self, before: set[str], until: Until, *, raise_errors: bool) -> Turn | None:
+    async def _drive(self, before: set[str], until: Until, *, raise_errors: bool, run_id: str) -> Turn | None:
         """Wait for the run(s) to finish, then build and log the Turn."""
         try:
             while True:
@@ -284,17 +286,17 @@ class Session:
                 self._outcome_from_history(new)
                 if self._outcome in ("failed", "interrupted"):
                     error = self._run_error or {"type": "session.failed"}
-                    self.log.write("turn", error=error)
+                    self.log.write("turn", run_id=run_id, error=error)
                     raise RunError(error)
                 completed = await self._after_success(until)
                 if completed is not None:
                     break
             turn = Turn.from_messages(new, completed=completed)  # history read after the final round
-            self.log.write("turn", **turn.to_record())
+            self.log.write("turn", run_id=run_id, **turn.to_record())
             return turn
         except Exception as e:
             if not isinstance(e, RunError):
-                self.log.write("turn", error=_client_error(e))
+                self.log.write("turn", run_id=run_id, error=_client_error(e))
             if raise_errors:
                 raise
             return None
@@ -391,17 +393,19 @@ class Session:
         except BaseException as e:
             self.state.forget(msg_id)
             self._inflight.pop(msg_id, None)
-            if started and isinstance(e, Exception):
-                self.log.write("turn", error=_client_error(e))
+            if started and isinstance(e, (Exception, asyncio.CancelledError)):
+                self.log.write("turn", run_id=msg_id, error=_client_error(e))
             await self._notify()
             raise
         if not wait:
-            self._spawn(self._drive(before, until, raise_errors=False))
+            self._spawn(self._drive(before, until, raise_errors=False, run_id=msg_id))
             return None
         try:
-            return await asyncio.wait_for(self._drive(before, until, raise_errors=True), timeout)
-        except TimeoutError:
-            self.log.write("turn", error={"type": "client.timeout"})
+            return await asyncio.wait_for(self._drive(before, until, raise_errors=True, run_id=msg_id), timeout)
+        except (TimeoutError, asyncio.CancelledError) as e:
+            # the run goes on in opencode, but nobody waits for it: end its trace
+            self.log.write("turn", run_id=msg_id,
+                           error={"type": "client.timeout"} if isinstance(e, TimeoutError) else _client_error(e))
             raise
 
     async def inject(self, text: str, *, wake: bool = False) -> str:
@@ -431,12 +435,12 @@ class Session:
             self.state.forget(msg_id)
             self._injected.discard(msg_id)
             self.log.write("inject.failed", id=msg_id, error=repr(e))
-            if started and isinstance(e, Exception):
-                self.log.write("turn", error=_client_error(e))
+            if started and isinstance(e, (Exception, asyncio.CancelledError)):
+                self.log.write("turn", run_id=msg_id, error=_client_error(e))
             await self._notify()
             raise
         if start_run:
-            self._spawn(self._drive(before, "tree", raise_errors=False))
+            self._spawn(self._drive(before, "tree", raise_errors=False, run_id=msg_id))
         return msg_id
 
     def background_jobs(self) -> list[dict]:
@@ -462,7 +466,8 @@ class Session:
     async def compact(self, *, timeout: float = 300) -> str:
         """Summarize the conversation with opencode's compaction; returns the summary text."""
         self._require_idle("compact")
-        self.log.write("run.started", origin="compact", id=None, text=None)
+        run_id = "cmp_" + secrets.token_hex(12)
+        self.log.write("run.started", origin="compact", id=run_id, text=None)
         self._compaction = asyncio.get_running_loop().create_future()
         try:
             try:
@@ -472,10 +477,10 @@ class Session:
             finally:
                 self._compaction = None
             await self.wait_idle(timeout, until="session")
-        except Exception as e:
-            self.log.write("compact", error=e.error if isinstance(e, RunError) else _client_error(e))
+        except (Exception, asyncio.CancelledError) as e:
+            self.log.write("compact", run_id=run_id, error=e.error if isinstance(e, RunError) else _client_error(e))
             raise
-        self.log.write("compact", text=data.get("text"), tokens=data.get("tokens"))
+        self.log.write("compact", run_id=run_id, text=data.get("text"), tokens=data.get("tokens"))
         return data.get("text") or ""
 
     def close(self) -> None:

@@ -5,11 +5,20 @@
 
 Needs the `mlflow` extra (`opencode-client[mlflow]`, i.e. mlflow-tracing). MLflow's tracking
 URI is process-global, so one process traces to one MLflow server.
+
+MLflow keeps a live trace in memory for MLFLOW_TRACE_BUFFER_TTL_SECONDS (default 1 hour, counted
+from the trace's start) and silently drops it after that. Agent runs can be longer, so the
+tracer raises the default to 7 days, unless you set the variable yourself. It must be in effect
+before the process starts its first MLflow trace, so create the tracer before any other MLflow
+tracing you do.
 """
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
+
+TRACE_BUFFER_TTL_SECONDS = 7 * 24 * 3600
 
 
 def _primitive(value: Any) -> Any:
@@ -19,6 +28,7 @@ def _primitive(value: Any) -> Any:
 
 class MlflowTracer:
     def __init__(self, tracking_uri: str, experiment: str = "opencode") -> None:
+        os.environ.setdefault("MLFLOW_TRACE_BUFFER_TTL_SECONDS", str(TRACE_BUFFER_TTL_SECONDS))
         try:
             import mlflow
         except ImportError as e:
@@ -32,11 +42,23 @@ class MlflowTracer:
     def start_span(self, name: str, *, span_type: str, parent: Any | None, start_ns: int,
                    inputs: Any = None, attributes: dict | None = None,
                    metadata: dict | None = None, tags: dict | None = None) -> Any:
-        root = {"metadata": metadata, "tags": tags, "experiment_id": self.experiment_id} if parent is None else {}
-        span = self._mlflow.start_span_no_context(name, span_type=span_type, parent_span=parent, inputs=inputs,
-                                                  attributes=attributes, start_time_ns=start_ns, **root)
-        if parent is None:
-            self.trace_ids.append(span.trace_id)
+        if parent is not None:
+            return self._mlflow.start_span_no_context(name, span_type=span_type, parent_span=parent, inputs=inputs,
+                                                      attributes=attributes, start_time_ns=start_ns)
+        # A run is always its own trace, even when prompt() is called inside the caller's MLflow span:
+        # with that span as the current context, MLflow would make the run a child and drop it.
+        from mlflow.tracing.provider import get_context_api
+        from opentelemetry.context import Context
+
+        context_api = get_context_api()
+        token = context_api.attach(Context())
+        try:
+            span = self._mlflow.start_span_no_context(
+                name, span_type=span_type, inputs=inputs, attributes=attributes, start_time_ns=start_ns,
+                metadata=metadata, tags=tags, experiment_id=self.experiment_id)
+        finally:
+            context_api.detach(token)
+        self.trace_ids.append(span.trace_id)
         return span
 
     def end_span(self, span: Any, *, end_ns: int, outputs: Any = None,

@@ -52,6 +52,7 @@ class OpencodeServer:
         self.proc = proc
         self.password = password
         self.tracer = tracer  # every session of this server is traced when set
+        self.flush_timeout = 10.0  # close() waits at most this long for the tracer to export
         self._server_log: IO[bytes] | None = None
         self._sessions: "weakref.WeakSet[Session]" = weakref.WeakSet()
         self._watcher: asyncio.Task | None = None
@@ -184,11 +185,6 @@ class OpencodeServer:
         self._closing = True
         for session in list(self._sessions):
             session.close()
-        if self.tracer is not None:
-            try:
-                await asyncio.to_thread(self.tracer.flush)
-            except Exception:
-                _logger.warning("flushing the tracer failed", exc_info=True)
         if self._watcher is not None:
             self._watcher.cancel()
         await self.bus.stop()
@@ -203,6 +199,14 @@ class OpencodeServer:
         if self._server_log is not None:
             self._server_log.close()
             self._server_log = None
+        if self.tracer is not None:  # last: an unreachable MLflow must not keep opencode running
+            try:
+                await asyncio.wait_for(asyncio.to_thread(self.tracer.flush), self.flush_timeout)
+            except asyncio.TimeoutError:
+                _logger.warning("tracer flush did not finish within %ss; traces may be incomplete",
+                                self.flush_timeout)
+            except Exception:
+                _logger.warning("flushing the tracer failed", exc_info=True)
 
     async def __aenter__(self) -> "OpencodeServer":
         return self

@@ -380,3 +380,41 @@ async def test_close_writes_closed_once(fake):
     session.close()
     closed = [r for r in session.log.read() if r["kind"] == "closed"]
     assert len(closed) == 1 and closed[0]["reason"] == "server gone"
+
+
+# ---- final-review fixes (tracing) ------------------------------------------
+async def test_ending_records_carry_the_run_id(fake):
+    srv, _, session = fake
+    task, mid = await start_prompt(srv, session)
+    await feed(session, *run_events(mid))
+    await asyncio.wait_for(task, 2)
+    [turn] = [r for r in session.log.read() if r["kind"] == "turn"]
+    assert turn["run_id"] == mid
+    ctask = asyncio.create_task(session.compact(timeout=2))
+    await until(lambda: srv.posts(f"/api/session/{SID}/compact"))
+    await feed(session, ev("session.compaction.ended", text="sum", tokens={}))
+    await asyncio.wait_for(ctask, 2)
+    [started] = [r for r in session.log.read() if r["kind"] == "run.started" and r["origin"] == "compact"]
+    [compact] = [r for r in session.log.read() if r["kind"] == "compact"]
+    assert started["id"] and compact["run_id"] == started["id"]
+
+
+async def test_cancelled_prompt_writes_turn_cancelled(fake):
+    srv, _, session = fake
+    task, mid = await start_prompt(srv, session)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    [turn] = [r for r in session.log.read() if r["kind"] == "turn"]
+    assert turn["error"]["type"] == "client.cancelled" and turn["run_id"] == mid
+
+
+async def test_cancelled_compact_writes_compact_cancelled(fake):
+    srv, _, session = fake
+    task = asyncio.create_task(session.compact(timeout=5))
+    await until(lambda: srv.posts(f"/api/session/{SID}/compact"))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    [c] = [r for r in session.log.read() if r["kind"] == "compact"]
+    assert c["error"]["type"] == "client.cancelled"

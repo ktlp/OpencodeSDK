@@ -46,10 +46,14 @@ class TraceBuilder:
         self.session_id = session_id
         self.backend = backend
         self._fork_of: str | None = None
+        # Runs replaced by a newer run before their ending record arrived (a spawned run's `turn` can
+        # land after the next run started): run id -> (run span, its spans still open).
+        self._finishing: dict[str, tuple[Any, list[Any]]] = {}
         self._reset()
 
     def _reset(self) -> None:
         self._run: Any | None = None
+        self._run_id: str | None = None
         self._open: list[Any] = []  # spans under the run that have not ended, in start order
         self._steps: dict[str, dict] = {}  # assistantMessageID -> {span, sid, reasoning, text}
         self._tools: dict[str, dict] = {}  # call id -> {span, name, start, input, attrs, mid, sid}
@@ -68,32 +72,45 @@ class TraceBuilder:
         ns = _record_ns(record)
         if kind == "run.started":
             if self._run is not None:
-                self._end_run(ns, error="superseded")
+                if self._run_id:  # it still gets its own ending record
+                    self._finishing[self._run_id] = (self._run, list(self._open))
+                    self._reset()
+                else:
+                    self._end_run(ns, error="superseded")
             self._start_run(record, ns)
         elif kind == "fork":
             if record.get("child") == self.session_id:
                 self._fork_of = record.get("parent")
-        elif self._run is None:
-            return
-        elif kind == "turn":
-            if record.get("error"):
-                self._end_run(ns, error=_error_text(record["error"]))
-            else:
-                attrs = {k: v for k, v in (("opencode.tokens", record.get("tokens")),
-                                           ("opencode.cost", record.get("cost"))) if v is not None}
-                self._end_run(ns, outputs={"text": record.get("text"), "completed": record.get("completed")},
-                              attributes=attrs)
-        elif kind == "compact":
-            if record.get("error"):
-                self._end_run(ns, error=_error_text(record["error"]))
-            else:
-                self._end_run(ns, outputs={"text": record.get("text"), "tokens": record.get("tokens")})
+        elif kind in ("turn", "compact"):
+            self._on_ending(kind, record, ns)
         elif kind == "closed":
             reason = str(record.get("reason") or "closed")
-            self._end_run(ns, error=reason, children_error=reason)
-        elif kind in _MARKERS:
+            for run_id in list(self._finishing):
+                span, open_spans = self._finishing.pop(run_id)
+                self._finish(span, open_spans, ns, error=reason, children_error=reason)
+            if self._run is not None:
+                self._end_run(ns, error=reason, children_error=reason)
+        elif kind in _MARKERS and self._run is not None:
             attrs = {k: v for k, v in record.items() if k not in ("ts", "kind")}
             self.backend.add_event(self._run, kind, time_ns=ns, attributes=attrs)
+
+    def _on_ending(self, kind: str, record: dict, ns: int) -> None:
+        """`turn` / `compact`: end the run they belong to (by run_id when the record carries one)."""
+        if record.get("error"):
+            result: dict = {"error": _error_text(record["error"])}
+        elif kind == "turn":
+            attrs = {k: v for k, v in (("opencode.tokens", record.get("tokens")),
+                                       ("opencode.cost", record.get("cost"))) if v is not None}
+            result = {"outputs": {"text": record.get("text"), "completed": record.get("completed")},
+                      "attributes": attrs}
+        else:
+            result = {"outputs": {"text": record.get("text"), "tokens": record.get("tokens")}}
+        run_id = record.get("run_id")
+        if run_id and run_id in self._finishing:
+            span, open_spans = self._finishing.pop(run_id)
+            self._finish(span, open_spans, ns, **result)
+        elif self._run is not None and (not run_id or not self._run_id or run_id == self._run_id):
+            self._end_run(ns, **result)
 
     def _start_run(self, record: dict, ns: int) -> None:
         origin = record.get("origin") or "prompt"
@@ -104,13 +121,30 @@ class TraceBuilder:
             attributes={"opencode.session_id": self.session_id, "opencode.origin": origin},
             metadata={"mlflow.trace.session": self.session_id},
             tags={"opencode.fork_of": self._fork_of} if self._fork_of else None)
+        self._run_id = record.get("id")
 
-    def _end_run(self, ns: int, *, outputs: Any = None, attributes: dict | None = None,
-                 error: str | None = None, children_error: str = "unfinished") -> None:
-        for span in reversed(self._open):
-            self.backend.end_span(span, end_ns=ns, error=children_error)
-        self.backend.end_span(self._run, end_ns=ns, outputs=outputs, attributes=attributes, error=error)
-        self._reset()
+    def _finish(self, run: Any, open_spans: list[Any], ns: int, *, outputs: Any = None,
+                attributes: dict | None = None, error: str | None = None,
+                children_error: str = "unfinished") -> None:
+        """End a run's open spans (innermost first), then the run; every end is attempted."""
+        first: Exception | None = None
+        for span in reversed(open_spans):
+            try:
+                self.backend.end_span(span, end_ns=ns, error=children_error)
+            except Exception as e:
+                first = first or e
+        try:
+            self.backend.end_span(run, end_ns=ns, outputs=outputs, attributes=attributes, error=error)
+        except Exception as e:
+            first = first or e
+        if first is not None:
+            raise first
+
+    def _end_run(self, ns: int, **kw: Any) -> None:
+        try:
+            self._finish(self._run, self._open, ns, **kw)
+        finally:
+            self._reset()
 
     def _start(self, name: str, span_type: str, parent: Any, start_ns: int, **kw: Any) -> Any:
         span = self.backend.start_span(name, span_type=span_type, parent=parent, start_ns=start_ns, **kw)
@@ -118,8 +152,8 @@ class TraceBuilder:
         return span
 
     def _end(self, span: Any, end_ns: int, **kw: Any) -> None:
-        self._open.remove(span)
         self.backend.end_span(span, end_ns=end_ns, **kw)
+        self._open.remove(span)  # only once ended: a span whose end failed is retried when the run ends
 
     def _parent_for(self, sid: str | None) -> Any:
         if sid == self.session_id:
@@ -205,7 +239,9 @@ class TraceBuilder:
         if step is None:
             return
         tokens = data.get("tokens") or {}
-        inp, out = int(tokens.get("input") or 0), int(tokens.get("output") or 0)
+        cache = tokens.get("cache") or {}
+        inp = int(tokens.get("input") or 0) + int(cache.get("read") or 0) + int(cache.get("write") or 0)
+        out = int(tokens.get("output") or 0)
         attrs: dict = {"opencode.finish": data.get("finish"), "opencode.tokens": tokens,
                        "mlflow.chat.tokenUsage": {"input_tokens": inp, "output_tokens": out,
                                                   "total_tokens": inp + out}}
