@@ -2,6 +2,7 @@
 
     uv run python main.py
     OPENCODE_MODEL=anthropic/claude-sonnet-5-5 uv run python main.py
+    MLFLOW_TRACKING_URI=http://localhost:5000 uv run python main.py   # also trace live to MLflow
 
 Starts its own `opencode serve` in a fresh temporary directory (the agent runs commands
 there, never in this repo) and writes <tmp>/logs/<sessionID>.jsonl for every session.
@@ -11,10 +12,11 @@ import os
 import tempfile
 from pathlib import Path
 
-from opencode_client import AutoContinue, FileExists, OpencodeServer, RunError
+from opencode_client import AutoContinue, FileExists, MlflowTracer, OpencodeServer, RunError
 
 MODEL = os.environ.get("OPENCODE_MODEL", "openai/gpt-6.2-astra-fast")
 REASONING_MODEL = os.environ.get("OPENCODE_REASONING_MODEL", "openai/gpt-6.2-sol#high")
+MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI")  # set it to trace every run live in MLflow
 
 
 def last_text(messages: list[dict]) -> str:
@@ -24,7 +26,9 @@ def last_text(messages: list[dict]) -> str:
 
 async def main() -> None:
     workdir = Path(tempfile.mkdtemp(prefix="opencode-demo-"))
-    async with await OpencodeServer.start(directory=workdir, log_dir=workdir / "logs", model=MODEL) as server:
+    tracer = MlflowTracer(MLFLOW_URI, experiment="opencode-demo") if MLFLOW_URI else None
+    async with await OpencodeServer.start(directory=workdir, log_dir=workdir / "logs", model=MODEL,
+                                          tracer=tracer) as server:
         session = await server.session()
 
         # 1 + 2. Prompt; the turn and every streamed event are logged, thinking included.
@@ -75,6 +79,8 @@ async def main() -> None:
         summary = await session.compact()
         print("compacted:", summary[:200])
         print("logs in", workdir / "logs")
+    if tracer is not None:
+        print(f"traces: {MLFLOW_URI}/#/experiments/{tracer.experiment_id}")
 
 
 if __name__ == "__main__":
