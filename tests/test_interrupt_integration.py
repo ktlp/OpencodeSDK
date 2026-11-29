@@ -42,6 +42,14 @@ async def test_interrupt_cancels_a_background_subagent(server):
     assert session.background_jobs()
     assert await asyncio.wait_for(session.interrupt(), 60) is True
     assert session.idle and not session.background_jobs()
+    returned_at = len(session.log.read())
+    await asyncio.sleep(5)  # the cancelled subagent's result reaches the parent after the cancel
+    later = [r["event"]["type"] for r in session.log.read()[returned_at:]
+             if r["kind"] == "event" and r["event"]["data"].get("sessionID") == session.id]
+    assert "session.execution.started" not in later  # the parent did not wake up after "stopped"
+    assert session.idle
+    turn = await session.prompt("Reply with just the word OK.", timeout=120)  # usable: not busy
+    assert "OK" in turn.text
 
 
 async def test_inject_interrupt_redirects_mid_tool(server):

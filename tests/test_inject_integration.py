@@ -32,9 +32,11 @@ async def test_inject_mid_tool_reaches_model_before_next_action(server):
 
     last = next(m for m in await session.messages() if m["type"] == "assistant")
     assert "BANANA" in " ".join(c.get("text", "") for c in last["content"] if c["type"] == "text")
-    outputs = str([r["event"]["data"].get("content") for r in events(session, "session.tool.success")])
-    assert "step3" not in outputs
-    assert any(r["kind"] == "inject.delivered" and r["id"] == mid for r in session.log.read())
+    records = session.log.read()
+    [delivered] = [i for i, r in enumerate(records) if r["kind"] == "inject.delivered" and r["id"] == mid]
+    # no new action after the model received it (some models send all three calls in one step, before it)
+    assert not [r for r in records[delivered:]
+                if r["kind"] == "event" and r["event"]["type"] == "session.tool.called"]
 
 
 async def test_prompt_waits_for_background_and_inject_lands_in_parent(server):
