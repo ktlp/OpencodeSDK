@@ -20,6 +20,7 @@ class FakeServer:
         self.requests: list[tuple[str, str, dict | None]] = []
         self.headers: list[httpx.Headers] = []
         self.fail_posts: set[str] = set()  # POST paths answered with 500
+        self.fail_gets: set[str] = set()  # GET paths answered with 500
         self.raise_posts: dict[str, list[Exception]] = {}  # POST path -> exceptions raised in turn
         self.messages: list[dict] = []  # newest first, like the server
         self.page_size: int | None = None  # set to paginate GET /message
@@ -39,6 +40,8 @@ class FakeServer:
             await gate.wait()
         if method == "POST" and self.raise_posts.get(path):
             raise self.raise_posts[path].pop(0)
+        if method == "GET" and path in self.fail_gets:
+            return httpx.Response(500, json={"error": "boom"})
         if method == "POST" and path in self.fail_posts:
             return httpx.Response(500, json={"error": "boom"})
         if method == "POST" and path == "/api/session":

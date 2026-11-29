@@ -142,7 +142,7 @@ async def test_close_unsubscribes(fake):
     _, server, session = fake
     session.close()
     await server.bus._dispatch('{"type": "session.step.started", "data": {"sessionID": "%s"}}' % SID)
-    assert kinds(session) == []
+    assert kinds(session) == ["closed"]  # no event recorded after close
 
 
 async def test_server_session_sets_model_and_uses_basic_auth(tmp_path):
@@ -318,3 +318,70 @@ async def test_compact_failure_raises(fake):
     with pytest.raises(RunError) as err:
         await asyncio.wait_for(task, 2)
     assert err.value.error == {"type": "x"}
+
+
+# ---- records a trace needs (tracing Task 1) --------------------------------
+async def test_prompt_writes_run_started_before_turn(fake):
+    srv, _, session = fake
+    task, mid = await start_prompt(srv, session, "hello")
+    await feed(session, *run_events(mid))
+    await asyncio.wait_for(task, 2)
+    started = [r for r in session.log.read() if r["kind"] == "run.started"]
+    assert len(started) == 1
+    assert (started[0]["origin"], started[0]["id"], started[0]["text"]) == ("prompt", mid, "hello")
+    assert kinds(session).index("run.started") < kinds(session).index("turn")
+
+
+async def test_prompt_timeout_writes_turn_error(fake):
+    _, _, session = fake
+    with pytest.raises(TimeoutError):
+        await session.prompt("hi", timeout=0.1)
+    [turn] = [r for r in session.log.read() if r["kind"] == "turn"]
+    assert turn["error"]["type"] == "client.timeout"
+
+
+async def test_non_run_error_under_prompt_writes_turn_error(fake):
+    srv, _, session = fake
+    task, mid = await start_prompt(srv, session)
+    srv.fail_gets = {f"/api/session/{SID}/message"}  # the history read inside _drive now gets a 500
+    await feed(session, *run_events(mid))
+    with pytest.raises(httpx.HTTPStatusError):
+        await asyncio.wait_for(task, 2)
+    [turn] = [r for r in session.log.read() if r["kind"] == "turn"]
+    assert turn["error"]["type"] == "client.error"
+
+
+async def test_failed_send_writes_turn_error(fake):
+    srv, _, session = fake
+    srv.fail_posts.add(PROMPT)
+    with pytest.raises(httpx.HTTPStatusError):
+        await session.prompt("hi")
+    assert kinds(session)[-2:] == ["run.started", "turn"]
+
+
+async def test_inject_wake_on_idle_writes_run_started(fake):
+    _, _, session = fake
+    mid = await session.inject("fyi", wake=True)
+    [r] = [r for r in session.log.read() if r["kind"] == "run.started"]
+    assert (r["origin"], r["id"], r["text"]) == ("inject", mid, "fyi")
+    session.close()
+
+
+async def test_compact_failure_writes_compact_error(fake):
+    srv, _, session = fake
+    task = asyncio.create_task(session.compact(timeout=2))
+    await until(lambda: srv.posts(f"/api/session/{SID}/compact"))
+    await feed(session, ev("session.compaction.failed", error={"type": "provider.quota", "message": "limit"}))
+    with pytest.raises(RunError):
+        await task
+    assert [r["origin"] for r in session.log.read() if r["kind"] == "run.started"] == ["compact"]
+    [c] = [r for r in session.log.read() if r["kind"] == "compact"]
+    assert c["error"]["type"] == "provider.quota"
+
+
+async def test_close_writes_closed_once(fake):
+    _, _, session = fake
+    await session._fail(RuntimeError("server gone"))
+    session.close()
+    closed = [r for r in session.log.read() if r["kind"] == "closed"]
+    assert len(closed) == 1 and closed[0]["reason"] == "server gone"

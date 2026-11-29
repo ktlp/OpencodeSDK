@@ -38,6 +38,10 @@ def new_message_id() -> str:
     return "msg_" + secrets.token_hex(12)
 
 
+def _client_error(e: BaseException) -> dict:
+    return {"type": "client.error", "message": repr(e)}
+
+
 class Session:
     _page_size = 200
 
@@ -188,6 +192,7 @@ class Session:
         """Wake every waiter with `exc` (session closed, server exited)."""
         if self._fatal is None:
             self._fatal = exc
+            self.log.write("closed", reason=str(exc))
         await self._notify()
 
     def _spawn(self, coro) -> asyncio.Task:
@@ -285,10 +290,10 @@ class Session:
             self.log.write("turn", **turn.to_record())
             return turn
         except Exception as e:
+            if not isinstance(e, RunError):
+                self.log.write("turn", error=_client_error(e))
             if raise_errors:
                 raise
-            if not isinstance(e, RunError):
-                self.log.write("turn", error={"type": "client.error", "message": repr(e)})
             return None
 
     def _outcome_from_history(self, new: list[dict]) -> None:
@@ -368,6 +373,7 @@ class Session:
         msg_id = new_message_id()
         self.state.expect(msg_id, wake=True)  # look busy before the first await
         self._inflight[msg_id] = True
+        started = False
         try:
             if model is not None:
                 r = await self.server.http.post(f"/api/session/{self.id}/model",
@@ -376,16 +382,24 @@ class Session:
             before = {m.get("id") for m in await self.messages()}
             self._attempts = 0
             self._reset_run()
+            self.log.write("run.started", origin="prompt", id=msg_id, text=text)
+            started = True
             await self._send(text, wake=True, msg_id=msg_id)
-        except BaseException:
+        except BaseException as e:
             self.state.forget(msg_id)
             self._inflight.pop(msg_id, None)
+            if started and isinstance(e, Exception):
+                self.log.write("turn", error=_client_error(e))
             await self._notify()
             raise
         if not wait:
             self._spawn(self._drive(before, until, raise_errors=False))
             return None
-        return await asyncio.wait_for(self._drive(before, until, raise_errors=True), timeout)
+        try:
+            return await asyncio.wait_for(self._drive(before, until, raise_errors=True), timeout)
+        except TimeoutError:
+            self.log.write("turn", error={"type": "client.timeout"})
+            raise
 
     async def inject(self, text: str, *, wake: bool = False) -> str:
         """Put outside information in front of the model; returns its message id.
@@ -402,15 +416,20 @@ class Session:
             self.state.expect(msg_id, wake=True)  # look busy before the first await
         self._injected.add(msg_id)
         self.log.write("inject.queued", id=msg_id, text=text, wake=wake)
+        started = False
         try:
             before = {m.get("id") for m in await self.messages()} if start_run else set()
             if start_run:
                 self._reset_run()
+                self.log.write("run.started", origin="inject", id=msg_id, text=text)
+                started = True
             await self._send(text, wake=wake, msg_id=msg_id)
         except BaseException as e:
             self.state.forget(msg_id)
             self._injected.discard(msg_id)
             self.log.write("inject.failed", id=msg_id, error=repr(e))
+            if started and isinstance(e, Exception):
+                self.log.write("turn", error=_client_error(e))
             await self._notify()
             raise
         if start_run:
@@ -440,14 +459,19 @@ class Session:
     async def compact(self, *, timeout: float = 300) -> str:
         """Summarize the conversation with opencode's compaction; returns the summary text."""
         self._require_idle("compact")
+        self.log.write("run.started", origin="compact", id=None, text=None)
         self._compaction = asyncio.get_running_loop().create_future()
         try:
-            r = await self.server.http.post(f"/api/session/{self.id}/compact", json={"delivery": "queue"})
-            r.raise_for_status()
-            data = await asyncio.wait_for(self._compaction, timeout)
-        finally:
-            self._compaction = None
-        await self.wait_idle(timeout, until="session")
+            try:
+                r = await self.server.http.post(f"/api/session/{self.id}/compact", json={"delivery": "queue"})
+                r.raise_for_status()
+                data = await asyncio.wait_for(self._compaction, timeout)
+            finally:
+                self._compaction = None
+            await self.wait_idle(timeout, until="session")
+        except Exception as e:
+            self.log.write("compact", error=e.error if isinstance(e, RunError) else _client_error(e))
+            raise
         self.log.write("compact", text=data.get("text"), tokens=data.get("tokens"))
         return data.get("text") or ""
 
@@ -460,6 +484,7 @@ class Session:
             task.cancel()
         if self._fatal is None:
             self._fatal = SessionClosedError(f"session {self.id} was closed")
+            self.log.write("closed", reason="session closed")
             try:
                 asyncio.get_running_loop().create_task(self._notify())
             except RuntimeError:  # no running loop: nobody can be waiting
