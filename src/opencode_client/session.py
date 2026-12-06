@@ -102,6 +102,7 @@ class Session:
         self._subagent_logs: set[asyncio.Task] = set()  # subagent.turn records being written
         self.subagent_turns: list[dict] = []  # every subagent.turn record of this session, oldest first
         self._children: dict[str, "Session"] = {}  # handles opened with subagent()
+        self.parent: str | None = None  # on a subagent() handle: the session that launched the subagent
         self._models: dict[str, str] = {}  # session id -> model of its latest step
         self._parents: dict[str, str] = {}  # subagent session id -> the session that launched it
         self._agents: dict[str, str] = {}  # subagent session id -> its agent
@@ -738,12 +739,18 @@ class Session:
         Idle with background work: waits in the inbox and is delivered when the background
         result wakes the session. Fully idle: seen on the next run, or now with wake=True.
         interrupt=True: act on it now. A running tool is cut short (interrupt with resume) and the
-        run continues with this text; otherwise it is wake=True.
+        run continues with this text; otherwise it is wake=True. Not on a subagent handle: OpenCode
+        cancels a subagent's job when its session is interrupted, even to resume, and its parent
+        would stop waiting for it. There the text is delivered after the running tool, as without
+        interrupt (logged as `inject.interrupt_skipped`).
         """
         if not text or not text.strip():
             raise ValueError("injected text must not be empty")
         msg_id = new_message_id()
         wake = wake or interrupt
+        if interrupt and self.parent is not None:
+            interrupt = False
+            self.log.write("inject.interrupt_skipped", id=msg_id, reason="subagent: an interrupt cancels its job")
         start_run = wake and self.state.idle
         if start_run:
             self.state.expect(msg_id, wake=True)  # look busy before the first await
@@ -909,6 +916,7 @@ class Session:
         handle = self._children.get(child)
         if handle is None or handle._fatal is not None:
             handle = self._children[child] = await self.server.session(child)
+            handle.parent = self._parents.get(child, self.id)
         return handle
 
     def _require_idle(self, action: str) -> None:

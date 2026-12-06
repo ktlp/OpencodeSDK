@@ -1,8 +1,9 @@
 """Steering: an agent works on its own; a supervisor (another agent, or you) corrects it mid-run.
 
-    uv run python examples/02_steering.py                        # supervisor agent steers the root agent
+    uv run python examples/02_steering.py --steerer user         # you steer the agent from the terminal
+    uv run python examples/02_steering.py --steerer user --target subagent   # ... you steer its subagent
+    uv run python examples/02_steering.py                        # a supervisor agent steers the root agent
     uv run python examples/02_steering.py --target subagent      # ... steers a subagent directly
-    uv run python examples/02_steering.py --steerer user         # scripted user message (+ anything you type)
 
 The worker writes a travel brief, one city per step, with a pause per city. The supervisor knows
 requirements the worker was not told (each section must end with "Best month: <month>"). It
@@ -12,23 +13,38 @@ lands after the worker's current tool call, before its next step: no restart, no
 --target root:      the worker is the session's own (root) agent.
 --target subagent:  a `lead` agent delegates the task to a `worker` subagent; the supervisor steers
                     the subagent itself (`session.subagent(job)` gives a handle to inject into).
---steerer agent:    the supervisor is an LLM session that judges the brief (default).
---steerer user:     a scripted user message after the first section; type more lines any time.
+--steerer agent:    the supervisor is an LLM session that judges the brief (default). You can type too.
+--steerer user:     you are the supervisor. The terminal is a live console (examples/_console.py): the
+                    worker's thinking, replies and tool calls scroll by, the status bar shows what it is
+                    doing and how far the brief is, and every line you type is injected at once as
+                    `USER: <line>`. Try, after the first section: "end every section with a line
+                    `Best month: <month>`, the earlier ones too". `!line` also cuts the running tool
+                    (the `sleep`) short; `/stop` interrupts; `/tui` prints how to watch the same session
+                    in OpenCode's TUI; `/quit` ends early. Each city waits --pause seconds (10 when you
+                    steer), to give you time. Without a terminal (or with --script) a scripted
+                    message is sent after the first section instead.
 """
 import argparse
 import asyncio
 import re
 
-from _common import MODEL, say, stdin_lines, tracer_from_env, workspace
+from _common import MODEL, say, tracer_from_env, workspace
+from _console import Console
 
-from opencode_client import Agent, OpencodeServer, Session, may_launch, read_only, write_config, write_only_in
+from opencode_client import (Agent, OpencodeServer, RunError, Session, may_launch, read_only, write_config,
+                             write_only_in)
 from opencode_client.logview import load, summary_lines
 
 CITIES = ["Lisbon", "Oslo", "Kyoto", "Lima"]
-TASK = (f"Write out/brief.md, a short travel brief on these cities, in this order: {', '.join(CITIES)}. "
-        "For each city, one at a time: first run `sleep 3` with your shell tool (research time), then "
-        "rewrite out/brief.md with all sections so far plus a new section `## <City>` of 2-3 sentences. "
-        "Never do two cities in one step. When all cities are done, reply DONE.")
+
+
+def task(pause: int) -> str:
+    return (f"Write out/brief.md, a short travel brief on these cities, in this order: {', '.join(CITIES)}. "
+            f"For each city, one at a time: first run `sleep {pause}` with your shell tool (research time), "
+            "then rewrite out/brief.md with all sections so far plus a new section `## <City>` of 2-3 "
+            "sentences. Never do two cities in one step. When all cities are done, reply DONE.")
+
+
 HIDDEN_REQUIREMENTS = ("The client wants every city section to end with its own line `Best month: <month>` "
                        "(the best month to visit), and temperatures, if any, in Celsius only.")
 SUPERVISOR_PROMPT = (
@@ -67,11 +83,11 @@ class Steerer:
         self.target = session
         self.found.set()
 
-    async def steer(self, text: str, sections: int) -> None:
+    async def steer(self, text: str, sections: int, interrupt: bool = False) -> None:
         if self.target is None or self.target.idle:
             say("not steering: the worker is not running")
             return
-        await self.target.inject(text)
+        await self.target.inject(text, interrupt=interrupt)
         self.sent.append((sections, text))
         say(f"steered ({sections} sections written):", text)
 
@@ -96,12 +112,8 @@ async def supervise_with_agent(server: OpencodeServer, steerer: Steerer, brief_p
             await steerer.steer("SUPERVISOR: " + verdict.split(":", 1)[-1].strip(), len(sections(brief)))
 
 
-async def supervise_as_user(steerer: Steerer, brief_path, done: asyncio.Event) -> None:
-    async def typed() -> None:  # anything typed in the terminal goes to the worker
-        async for line in stdin_lines():
-            await steerer.steer("USER: " + line, len(sections(brief_path.read_text() if brief_path.exists() else "")))
-
-    typing = asyncio.create_task(typed())
+async def scripted_user(steerer: Steerer, brief_path, done: asyncio.Event) -> None:
+    """Without a terminal: the line you would type, sent once the first section is written."""
     await steerer.found.wait()
     while not done.is_set() and not (brief_path.exists() and sections(brief_path.read_text())):
         await asyncio.sleep(1)
@@ -109,14 +121,15 @@ async def supervise_as_user(steerer: Steerer, brief_path, done: asyncio.Event) -
         await steerer.steer("USER: change of requirements: end every city section with its own line "
                             "`Best month: <month>`. Add it to the sections you already wrote too.",
                             len(sections(brief_path.read_text())))
-    await done.wait()
-    typing.cancel()
 
 
 async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", choices=["root", "subagent"], default="root")
     parser.add_argument("--steerer", choices=["agent", "user"], default="agent")
+    parser.add_argument("--pause", type=int, help="seconds of `sleep` per city (default 3; 10 when you steer)")
+    parser.add_argument("--script", action=argparse.BooleanOptionalAction, default=None,
+                        help="--steerer user: send a scripted message (default: only without a terminal)")
     args = parser.parse_args()
 
     work, logs = workspace("steering")
@@ -138,15 +151,42 @@ async def main() -> None:
         else:
             session = await server.session(agent="lead", on_background=on_background)
 
-        supervise = (supervise_with_agent(server, steerer, brief_path, done) if args.steerer == "agent"
-                     else supervise_as_user(steerer, brief_path, done))
-        supervisor_task = asyncio.create_task(supervise)
-        try:
-            turn = await session.prompt(TASK, timeout=900)
-        finally:
-            done.set()
-        await asyncio.gather(supervisor_task, return_exceptions=True)
-        say("finished:", turn.text.strip().splitlines()[-1][:200])
+        def brief_sections() -> int:
+            return len(sections(brief_path.read_text())) if brief_path.exists() else 0
+
+        async def typed(text: str, interrupt: bool) -> None:  # a line you type goes to the worker
+            if interrupt and args.target == "subagent":  # see Session.inject: it would cancel the subagent
+                say("(a subagent's tool is not cut short: your line lands right after it)")
+            await steerer.steer("USER: " + text, brief_sections(), interrupt)
+
+        def status() -> str:
+            who = "not started" if steerer.target is None else ("worker (subagent)" if args.target == "subagent"
+                                                                else "worker")
+            return f"brief: {brief_sections()}/{len(CITIES)} sections · you steer: {who}"
+
+        async with Console(session, name="lead" if args.target == "subagent" else "worker", on_line=typed,
+                           status=status) as console:
+            interactive_user = args.steerer == "user" and console.interactive
+            pause = args.pause or (10 if interactive_user else 3)
+            script = (args.steerer == "user" and not console.interactive) if args.script is None else args.script
+            supervisors = []
+            if args.steerer == "agent":
+                supervisors.append(supervise_with_agent(server, steerer, brief_path, done))
+            if script:
+                supervisors.append(scripted_user(steerer, brief_path, done))
+            if interactive_user:
+                say("you supervise the worker: type a line to steer it (it lands before its next step).")
+            supervisor_tasks = [asyncio.create_task(s) for s in supervisors]
+            try:
+                turn = await session.prompt(task(pause), timeout=900)
+                say("finished:", turn.text.strip().splitlines()[-1][:200] if turn.text.strip() else "(no text)")
+            except RunError as e:  # e.g. you typed /stop
+                say("the run ended early:", e)
+            finally:
+                done.set()
+                for t in supervisor_tasks:  # the worker is done (or you quit): no more supervising
+                    t.cancel()
+                await asyncio.gather(*supervisor_tasks, return_exceptions=True)
 
     brief = brief_path.read_text() if brief_path.exists() else ""
     print("\n" + brief)

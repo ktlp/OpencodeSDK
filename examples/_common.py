@@ -1,14 +1,11 @@
 """Small helpers shared by the examples (not part of the library)."""
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import os
-import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import AsyncIterator
 
 # Models are `provider/model#variant`; the variant is the reasoning effort. OpenCode Go models by
 # default (an OpenCode Go subscription); set the variables to use others, e.g. opencode/big-pickle.
@@ -28,9 +25,14 @@ def workspace(name: str) -> tuple[Path, Path]:
 _START = time.monotonic()
 
 
+def elapsed() -> float:
+    """Seconds since the example started."""
+    return time.monotonic() - _START
+
+
 def say(*parts: object) -> None:
     """Print with the seconds since the example started."""
-    print(f"[{time.monotonic() - _START:6.1f}s]", *parts, flush=True)
+    print(f"[{elapsed():6.1f}s]", *parts, flush=True)
 
 
 def tracer_from_env():
@@ -41,18 +43,6 @@ def tracer_from_env():
     from opencode_client import MlflowTracer
 
     return MlflowTracer(uri, experiment="opencode-examples")
-
-
-async def stdin_lines() -> AsyncIterator[str]:
-    """Lines typed in the terminal, as they come (nothing when stdin is not a terminal)."""
-    if not sys.stdin.isatty():
-        return
-    while True:
-        line = await asyncio.to_thread(sys.stdin.readline)
-        if not line:
-            return
-        if line.strip():
-            yield line.strip()
 
 
 def snapshot(root: Path, *, skip: tuple[str, ...] = ()) -> dict[str, str]:

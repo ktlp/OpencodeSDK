@@ -55,12 +55,57 @@ Each example is one runnable file in `examples/`, with its options in its docstr
 | example | what it shows |
 |---|---|
 | `01_quickstart.py` | prompt, thinking, steering a running agent, reading the log |
-| `02_steering.py` | an agent works autonomously; a supervisor **agent** or a **user** steers it mid-run. `--target root` or `--target subagent` (steer the subagent directly) |
-| `03_decision_windows.py` | decide within a time window on new data; then results arrive in parts until the next window; you can type to steer at any time |
+| `02_steering.py` | an agent works autonomously; a supervisor **agent** steers it mid-run, or **you** do from a live console (`--steerer user`). `--target root` or `--target subagent` (steer the subagent directly) |
+| `03_decision_windows.py` | decide within a time window on new data; then results arrive in parts until the next window. You watch it live and steer it as its manager, in any phase |
 | `04_scheduled_team.py` | a lead agent with predefined subagents (prompt, model, effort), run on a schedule, read-only except `reports/` |
 | `05_resilience.py` | the agent finishes its work while a third of its model calls fail and the server is killed now and then |
 
 Set `MLFLOW_TRACKING_URI` to trace any of them live (see [Trace in MLflow](#trace-in-mlflow)).
+
+### Steer it yourself, live
+
+`02_steering.py --steerer user` and `03_decision_windows.py` turn the terminal into a live console
+(`examples/_console.py`, standard library only):
+
+```
+[  31.4s] → trader   RESULTS window 1, part 2/2: actual demand for 4 of 4 quarter hours: [25.6, ...
+[  31.7s] you        heatwave coming: demand will run 15% above forecast, buy accordingly
+[  31.7s] → trader   USER: heatwave coming: demand will run 15% above forecast, buy accordingly
+[  39.7s] trader     thinking: Respond one sentence acknowledge from then. ...
+[  39.7s] trader     Understood—I'll base future purchases on 115% of the demand forecast to account for ...
+[  46.2s] trader     DECISION: BUY 132
+ 0:44 │ trader: thinking (467 chars) "…target80th percentile. Error ±5%" │ window 2/2: DECIDE, deadline in 15s
+steer> _
+```
+
+What the agent receives, thinks, says and does (subagents included) scrolls by. The status bar
+shows what it is doing at this moment and where the example is (window, time left). Type on the
+bottom line:
+
+| you type | what happens |
+|---|---|
+| a line | `inject("USER: <line>", wake=True)`: lands after the running tool, before the model's next step; an idle agent starts a run on it |
+| `!line` | the same, and the running tool is cut short (`interrupt=True`; not for subagents, see below) |
+| `/stop` | `session.interrupt()`: the agent stops and keeps its history |
+| `/tui` | prints the command that opens **OpenCode's own TUI** on the same session, for another terminal |
+| `/quit` | ends the example early (its summary still prints) |
+
+In OpenCode's TUI (`OPENCODE_SERVER_PASSWORD=... opencode --server <url> --session <id>`) you
+watch the session rendered natively. A message you send there while the agent runs is delivered as
+a steer too, before its next step, and the client's `prompt()` returns the steered result.
+Without a terminal (piped, CI) the examples send a scripted message instead; `--script` forces it.
+
+To use the console in your own code:
+
+```python
+from _console import Console    # examples/_console.py
+
+async with Console(session, name="trader", status=lambda: "window 2: 9 s left") as console:
+    await session.prompt("...")   # or your own loop; typed lines are injected meanwhile
+print(console.sent)               # the lines you sent
+```
+
+`Console(on_line=...)` replaces what a typed line does, e.g. to steer a subagent instead of the root.
 
 ## How to
 
@@ -106,7 +151,7 @@ analyst                opencode-go/kimi-k3.1-pro#high                   8      7
 Client records:
 - `run.started`, and `turn` at the end of a run (text, thinking, tools, tokens, or the error);
 - `subagent.turn`;
-- `inject.queued`/`inject.delivered`, `interrupt`, `auto_continue`, `permission`;
+- `inject.queued`/`inject.delivered`/`inject.interrupt_skipped`, `interrupt`, `auto_continue`, `permission`;
 - `recover`, `stall`, `server.exited`;
 - `background.started`/`background.ended`, `fork`, `compact`, `resync`, `closed`.
 
@@ -135,6 +180,10 @@ async def on_background(job):                      # called when a subagent star
 session = await server.session(agent="lead", on_background=on_background)
 ```
 
+`inject(..., interrupt=True)` on a subagent handle does not cut its tool short: OpenCode cancels a
+subagent's job when its session is interrupted, and its parent would stop waiting for it. The text
+is delivered after the running tool instead (logged as `inject.interrupt_skipped`).
+
 Tell the parent agent (in its prompt) that a supervisor may steer its subagents. Otherwise it may
 distrust a subagent that changes course and re-launch the task. A supervisor can itself be an
 agent: `02_steering.py` feeds the work so far to a supervisor session and injects whatever
@@ -151,7 +200,7 @@ windows:
 | the deadline nears | `inject("N s left, decide now")` |
 | the deadline passes | `TimeoutError` (the run was interrupted): apply a fallback and `inject` a note |
 | a part of the results arrives | `inject(part, wake=True)`: starts a run if idle, steers it if busy |
-| the user types | `inject("USER: ...", wake=True)`: same, in any phase |
+| you type (live console) | `inject("USER: ...", wake=True)`: same, in any phase |
 
 ### Give an agent a team, with read-only files
 
@@ -269,7 +318,7 @@ src/opencode_client/
   events.py       the server's event stream
   autocontinue.py AutoContinue, FileExists
   tracing.py      log records -> spans; mlflow_tracer.py: the MLflow backend
-examples/         runnable use cases (see above), with shared helpers in _common.py and _fault_proxy.py
+examples/         runnable use cases (see above); helpers: _common.py, _console.py (live console), _fault_proxy.py
 tests/            unit tests (fake server) and live integration tests
 infra/mlflow/     MLflow tracking server (docker compose)
 ```

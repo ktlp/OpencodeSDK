@@ -68,6 +68,20 @@ async def test_subagent_handle_injects_into_the_child(tmp_path):
     assert child._fatal is not None  # closing the parent closes its handles
 
 
+async def test_subagent_handle_inject_interrupt_does_not_cancel_the_subagent(tmp_path):
+    # OpenCode cancels a subagent's background job when its session is interrupted (even with
+    # resume=true): its parent would get a "cancelled" result while the subagent kept working.
+    srv, _, session = make_session(tmp_path)
+    await feed(session, job("running"))
+    child = await session.subagent("ses_child")
+    await feed(child, ev("session.execution.started", "ses_child"))
+    mid = await asyncio.wait_for(child.inject("stop that, do X", interrupt=True), 2)
+    [body] = srv.posts("/api/session/ses_child/prompt")
+    assert body["id"] == mid and body["delivery"] == "steer"  # still delivered, at the next step
+    assert srv.posts("/api/session/ses_child/interrupt") == []
+    assert any(r["kind"] == "inject.interrupt_skipped" for r in child.log.read())
+
+
 async def test_server_session_with_agent_skips_server_model(tmp_path):
     srv, server, _ = make_session(tmp_path)
     s = await server.session(agent="lead")
