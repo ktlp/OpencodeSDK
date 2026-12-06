@@ -7,6 +7,8 @@ An async Python client for [OpenCode 2](https://opencode.ai) agents. It starts (
 - **steer** it mid-run (`inject`), or **interrupt** it, whether it is the main agent or a subagent;
 - give it a **team** of subagents with their own prompts, models and effort, and **permissions**
   (e.g. read-only everywhere except one folder);
+- keep it **running when model calls fail**: retries, fallback models, stall detection, subagent
+  revival, server restarts;
 - **log** everything to one JSONL file per session tree, subagents included, and read it with a
   timeline viewer; optionally **trace** live to MLflow.
 
@@ -26,14 +28,14 @@ The examples use OpenCode Go models (`opencode-go/...`). To use others, set `OPE
 ```python
 import asyncio
 from pathlib import Path
-from opencode_client import OpencodeServer
+from opencode_client import OpencodeServer, Resilience
 
 async def main():
     work = Path("work")
     work.mkdir(exist_ok=True)                   # the agent's project directory
     async with await OpencodeServer.start(directory=work, log_dir="logs",
                                           model="opencode-go/glm-5.4#low") as server:
-        session = await server.session()
+        session = await server.session(resilience=Resilience(fallback_models=["opencode-go/minimax-m4#low"]))
         turn = await session.prompt("Is 1001 prime? Think it through.", model="opencode-go/kimi-k3.1-pro#high")
         print(turn.text)                    # the answer
         print(turn.reasoning)               # the model's thinking
@@ -48,18 +50,17 @@ writes and runs commands there. The examples use a fresh temp directory, never t
 
 ## Examples
 
-Each example is one runnable file in `examples/`, with its usage in its docstring.
+Each example is one runnable file in `examples/`, with its options in its docstring.
 
 | example | what it shows |
 |---|---|
 | `01_quickstart.py` | prompt, thinking, steering a running agent, reading the log |
-| `02_thinking_check.py` | thinking is logged, across 8 models and for a subagent; prints a table |
-| `03_steering.py` | an agent works autonomously; a supervisor **agent** or a **user** steers it mid-run. `--target root` or `--target subagent` (steer the subagent directly) |
-| `04_decision_windows.py` | decide within a time window on new data; then results arrive in parts until the next window; you can type to steer at any time |
-| `05_scheduled_team.py` | a lead agent with predefined subagents (prompt, model, effort), run on a schedule, read-only except `reports/` |
-| `06_mlflow_live_trace.py` | a long run with subagents, traced live in MLflow |
+| `02_steering.py` | an agent works autonomously; a supervisor **agent** or a **user** steers it mid-run. `--target root` or `--target subagent` (steer the subagent directly) |
+| `03_decision_windows.py` | decide within a time window on new data; then results arrive in parts until the next window; you can type to steer at any time |
+| `04_scheduled_team.py` | a lead agent with predefined subagents (prompt, model, effort), run on a schedule, read-only except `reports/` |
+| `05_resilience.py` | the agent finishes its work while a third of its model calls fail and the server is killed now and then |
 
-Results of running them on 2026-12-06 are in [docs/findings.md](docs/findings.md).
+Set `MLFLOW_TRACKING_URI` to trace any of them live (see [Trace in MLflow](#trace-in-mlflow)).
 
 ## How to
 
@@ -77,8 +78,9 @@ set: `opencode-go/glm-5.4#high`, `opencode-go/claude-haiku-5-5#max`, `openai/gpt
 - `turn.subagents` has one record per subagent round of that run, each with its own `reasoning`,
   `text`, `tool_calls` and `tokens`.
 - The log has every thinking block as it ends (`session.reasoning.ended`), for every session of the tree.
-- Thinking needs effort: at `low`/`none` many models think little or not at all, and OpenAI,
-  Anthropic and Google models return a summary rather than the raw thinking.
+- Thinking needs effort: at `low`/`none` many models think little or not at all, so use `#high` to
+  read it. OpenAI, Anthropic and Google models return a summary rather than the raw thinking. Some
+  providers send the thinking text but report 0 thinking tokens.
 
 ### Read a log
 
@@ -101,10 +103,14 @@ root (lead)            opencode-go/glm-5.4#low                          3      0
 analyst                opencode-go/kimi-k3.1-pro#high                   8      7    3083       636      674
 ```
 
-Client records: `run.started`, `turn` (end of a run: text, thinking, tools, tokens, or the error),
-`subagent.turn`, `inject.queued`/`inject.delivered`, `interrupt`, `auto_continue`, `permission`,
-`background.started`/`background.ended`, `fork`, `compact`, `resync`, `closed`. In code:
-`opencode_client.logview.load(path)`, `thinking(records)` and `timeline(records)`.
+Client records:
+- `run.started`, and `turn` at the end of a run (text, thinking, tools, tokens, or the error);
+- `subagent.turn`;
+- `inject.queued`/`inject.delivered`, `interrupt`, `auto_continue`, `permission`;
+- `recover`, `stall`, `server.exited`;
+- `background.started`/`background.ended`, `fork`, `compact`, `resync`, `closed`.
+
+In code: `opencode_client.logview.load(path)`, `thinking(records)` and `timeline(records)`.
 
 ### Steer a running agent
 
@@ -131,12 +137,12 @@ session = await server.session(agent="lead", on_background=on_background)
 
 Tell the parent agent (in its prompt) that a supervisor may steer its subagents. Otherwise it may
 distrust a subagent that changes course and re-launch the task. A supervisor can itself be an
-agent: `03_steering.py` feeds the work so far to a supervisor session and injects whatever
+agent: `02_steering.py` feeds the work so far to a supervisor session and injects whatever
 corrections it replies with.
 
 ### Decide within a time window, then reason about results
 
-The pattern in `04_decision_windows.py` uses one long-lived session, so the agent remembers earlier
+The pattern in `03_decision_windows.py` uses one long-lived session, so the agent remembers earlier
 windows:
 
 | event | call |
@@ -175,11 +181,51 @@ session = await server.session(agent="lead")
   tool. `rule(action, resource, effect)` writes any other rule.
 - Shell commands can write files, so for read-only agents the shell is off (`read_only()`). They read
   with the read/glob/grep tools.
-- opencode enforces the rules: a denied call fails with `Permission denied: edit` and the agent
-  carries on. Your `on_permission` callback sees only rules whose effect is `ask`.
+- OpenCode enforces the rules: a denied call fails with `Permission denied: edit` and the agent
+  carries on. This does not depend on the model's cooperation. Your `on_permission` callback sees only
+  rules whose effect is `ask`.
 - Subagents run in the background. Each round is logged in the lead's log as a `subagent.turn` record.
-- "On a regular basis": call the run in a loop (`--every` in `05_scheduled_team.py`), or start the
+- "On a regular basis": call the run in a loop (`--every` in `04_scheduled_team.py`), or start the
   script with `--runs 1` from cron or a systemd timer.
+
+### Keep the agent running when model calls fail
+
+Model calls fail: provider outages, rate limits, dropped connections, requests that hang, expired
+keys, regions or quotas, malformed answers. Two layers handle this.
+
+**OpenCode** retries transient errors itself (5xx, 429, dropped connections, timeouts), with backoff,
+for about a minute and a half. It fails at once on errors a retry cannot fix (auth, malformed output).
+A request that hangs is noticed only after its provider's `headerTimeout` (5 minutes by default).
+
+**A `Resilience` policy** on the session handles everything that gets through:
+
+```python
+from opencode_client import Resilience
+
+policy = Resilience(
+    fallback_models=["opencode-go/minimax-m4#low", "openai/gpt-6.2-sol#high"],
+    attempts=2,          # tries per model before the next one
+    backoff=5,           # seconds, doubling with each failure in a row (max_backoff=300)
+    stall_timeout=120,   # a model call silent this long is interrupted and continued
+    on_failure=alert,    # called with every recovery record, e.g. to page someone
+)
+session = await server.session(agent="lead", resilience=policy)
+turn = await session.prompt("...")   # returns when the work is done, whatever failed meanwhile
+```
+
+| failure | what the client does |
+|---|---|
+| the run fails (OpenCode gave up) | waits, then continues the run with "continue where you left off", on the same model and then on the next fallback. The session keeps its history, so finished work is not redone |
+| auth, region, unknown model, quota, malformed output | switches to the next model at once |
+| context too long | compacts the conversation, then continues |
+| a model call goes silent for `stall_timeout` | interrupts it and continues (tool calls may take as long as they need) |
+| a subagent's run fails or stalls | revives it, on a fallback model if needed. Its parent is told so it waits instead of relaunching; the session stays busy until the subagent reports |
+| `opencode serve` exits | the server restarts it on the same port (`OpencodeServer.start(restart=True)`, the default); sessions re-sync and the run continues |
+
+With `forever=True` (the default) the model chain starts over after the last fallback, so the agent
+never gives up; with `forever=False`, `prompt()` raises `RunError` once every model failed. A
+user's `interrupt()` is never undone by the policy. After a recovered run, the session goes back to
+its first model. `05_resilience.py` shows all of it under injected faults.
 
 ### Other features
 
@@ -195,12 +241,11 @@ session = await server.session(agent="lead")
 ```bash
 cp infra/mlflow/.env.example infra/mlflow/.env       # set passwords
 docker compose -f infra/mlflow/docker-compose.yml up -d --build   # UI: http://localhost:5000
-MLFLOW_TRACKING_URI=http://localhost:5000 uv run python examples/03_steering.py
+MLFLOW_TRACKING_URI=http://localhost:5000 uv run python examples/02_steering.py
 ```
 
-Every example traces when `MLFLOW_TRACKING_URI` is set. In code:
-`OpencodeServer.start(..., tracer=MlflowTracer(uri, experiment="name"))`. There is one trace per run,
-with model steps, tool calls and subagents as spans.
+In code: `OpencodeServer.start(..., tracer=MlflowTracer(uri, experiment="name"))`. There is one trace
+per run, with model steps, tool calls and subagents as spans.
 
 ## Tests
 
@@ -214,8 +259,9 @@ OPENCODE_TEST_MODEL=opencode-go/glm-5.4#low uv run pytest -m integration
 
 ```
 src/opencode_client/
-  server.py       start/connect to `opencode serve`; server.session(agent=..., model=...)
-  session.py      prompt, inject, interrupt, subagent(), fork, compact, logging
+  server.py       start/connect to `opencode serve` (restarts it if it exits); server.session(...)
+  session.py      prompt, inject, interrupt, subagent(), fork, compact, recovery, logging
+  resilience.py   Resilience: retries, fallback models, stall timeout
   agents.py       Agent + permission helpers -> opencode.json
   logview.py      read a log: timeline and thinking summary (python -m opencode_client.logview)
   turn.py         Turn: text, reasoning, tool calls, tokens, subagents
@@ -223,8 +269,7 @@ src/opencode_client/
   events.py       the server's event stream
   autocontinue.py AutoContinue, FileExists
   tracing.py      log records -> spans; mlflow_tracer.py: the MLflow backend
-examples/         runnable use cases (see above); _common.py holds their shared helpers
+examples/         runnable use cases (see above), with shared helpers in _common.py and _fault_proxy.py
 tests/            unit tests (fake server) and live integration tests
-docs/findings.md  what was verified live; docs/design/: design notes and plans
 infra/mlflow/     MLflow tracking server (docker compose)
 ```

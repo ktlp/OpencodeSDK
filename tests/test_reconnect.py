@@ -1,4 +1,4 @@
-"""Final-review findings: reconnect/resync, crashes, missed permission requests."""
+"""Reconnects and re-syncs, server crashes, permission requests asked while disconnected."""
 import asyncio
 
 import httpx

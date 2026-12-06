@@ -1,7 +1,7 @@
 """Decision windows: decide before a deadline, then reason about results that arrive in parts.
 
-    uv run python examples/04_decision_windows.py                 # 3 windows, about 3 minutes
-    uv run python examples/04_decision_windows.py --window 90 --deadlines 30,30,30
+    uv run python examples/03_decision_windows.py                 # 3 windows, about 3 minutes
+    uv run python examples/03_decision_windows.py --window 90 --deadlines 30,30,30
 
 A simulated energy desk. Every `--window` seconds a window opens with new data (a demand
 forecast and a price for the next delivery hour). The agent must answer `DECISION: BUY <MWh>`

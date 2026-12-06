@@ -139,7 +139,7 @@ def test_new_run_without_id_supersedes_an_open_one():
     assert first["error"] == "superseded" and second["end"] is None
 
 
-# ---- final-review fixes -------------------------------------------------------
+# ---- edge cases ---------------------------------------------------------------
 def test_late_turn_ends_its_own_run_not_the_next_one():
     fb, tb = build()
     feed(tb, run_started(id="a"), run_started(origin="compact", text=None, id="b"),
@@ -226,7 +226,7 @@ def test_repeated_start_events_do_not_duplicate_spans():
     assert len(fb.named("gpt-x")) == 1 and len(fb.named("shell")) == 1
 
 
-# ---- subagents (Task 3) -------------------------------------------------------
+# ---- subagents -----------------------------------------------------------------
 def subagent_launch(call="c1", child="ses_child", prompt="do it", mid="m1"):
     """The parent's step with a `subagent` tool call that launches `child`."""
     return [step_started(mid=mid),

@@ -14,8 +14,8 @@
 Models are `provider/model#variant`; the variant is the reasoning effort (`low`, `high`, `max`, ...
 depending on the model: `GET /api/model` lists each model's variants). Permission rules are
 checked in order and the last matching rule wins, so each helper starts with a broad rule and
-adds its exceptions after it. Verified on OpenCode 2.4.2: a denied edit or shell call fails with
-"Permission denied: ..." and the agent carries on.
+adds its exceptions after it. A denied edit or shell call fails with "Permission denied: ..."
+and the agent carries on.
 """
 from __future__ import annotations
 

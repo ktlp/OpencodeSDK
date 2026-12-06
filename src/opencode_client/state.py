@@ -24,7 +24,7 @@ def wakes(item: dict | None) -> bool:
     return item.get("type") == "synthetic" and text.lstrip().startswith("<background-result")
 
 
-_ROOT_DONE = {"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"}
+RUN_ENDS = {"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"}
 
 
 class TreeState:
@@ -36,6 +36,8 @@ class TreeState:
         self.pending: set[str] = set()  # inbox items of the root that will wake it
         self.quiet: set[str] = set()  # items we sent with resume=False: they wait without waking
         self._expected: set[str] = set()  # items we sent with resume=True
+        self.revivals: set[str] = set()  # failed subagents being revived by the client (not server jobs)
+        self.orphans: set[str] = set()  # jobs that died with a crashed server, still listed as running
 
     @property
     def session_idle(self) -> bool:
@@ -43,7 +45,7 @@ class TreeState:
 
     @property
     def idle(self) -> bool:
-        return self.session_idle and not self.jobs
+        return self.session_idle and not self.jobs and not self.revivals
 
     def involves(self, event: dict) -> bool:
         data = event.get("data") or {}
@@ -86,7 +88,7 @@ class TreeState:
         elif sid == self.root:
             if etype == "session.execution.started":
                 self.running = True
-            elif etype in _ROOT_DONE:
+            elif etype in RUN_ENDS:
                 self.running = False
             elif etype == "session.inbox.enqueued":
                 inbox_id = data.get("inboxID")
@@ -106,6 +108,7 @@ class TreeState:
         if child:
             self.sessions.add(child)
         if job.get("status") == "running":
+            self.orphans.discard(job["id"])  # a new round of that subagent: alive again
             if job["id"] not in self.jobs:
                 out.append(("job.started", job))
             self.jobs[job["id"]] = job
@@ -125,7 +128,8 @@ class TreeState:
                     self.sessions.add(child)
                     grew = True
         self.jobs = {j["id"]: j for j in jobs
-                     if j.get("status") == "running" and j.get("sessionID") in self.sessions}
+                     if j.get("status") == "running" and j.get("sessionID") in self.sessions
+                     and j["id"] not in self.orphans}
         inbox_ids = {i["id"] for i in inbox if i.get("id")}
         self.quiet &= inbox_ids
         self._expected &= inbox_ids

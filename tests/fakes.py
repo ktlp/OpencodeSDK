@@ -55,7 +55,7 @@ class FakeServer:
         if method == "POST" and path.endswith("/prompt"):
             return httpx.Response(200, json={"data": {"id": body["id"], "type": "user"}})
         if method == "POST" and path.endswith("/interrupt"):
-            return httpx.Response(200, json={"interrupted": self.interrupt_result})  # not wrapped, like 2.4.2
+            return httpx.Response(200, json={"interrupted": self.interrupt_result})  # not wrapped in `data`, like OpenCode's
         if method == "POST" and path.endswith("/cancel"):
             return httpx.Response(204)
         if method == "POST" and path.endswith("/fork"):

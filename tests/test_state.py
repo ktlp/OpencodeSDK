@@ -19,7 +19,7 @@ FORK_NOTICE = {"type": "synthetic", "payload": {"text": "<fork-notice>\nThis con
 
 
 def test_inbox_items_that_do_not_wake_are_ignored():
-    # verified: a fork starts with a synthetic fork-notice waiting in its inbox; it does not start a run
+    # a fork starts with a synthetic fork-notice waiting in its inbox; it does not start a run
     s = TreeState(R)
     s.apply(ev("session.inbox.enqueued", inboxID="msg_fork_notice", item=FORK_NOTICE))
     s.apply(ev("session.inbox.enqueued", inboxID="msg_tui", item={"type": "user", "payload": {"text": "x"}}))
@@ -44,7 +44,7 @@ def test_prompt_lifecycle():
 
 
 def test_background_result_pending_keeps_tree_busy():
-    # verified order: enqueued(background-result) -> job completed -> execution.started
+    # OpenCode's order: enqueued(background-result) -> job completed -> execution.started
     s = TreeState(R)
     s.apply(ev("session.execution.started"))
     assert s.apply(job("running")) == [("job.started", job("running")["data"]["info"])]

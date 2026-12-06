@@ -1,7 +1,7 @@
 """A team on a schedule: a lead agent with predefined subagents, read-only except one folder.
 
-    uv run python examples/05_scheduled_team.py                    # 2 runs, 30 s apart
-    uv run python examples/05_scheduled_team.py --runs 5 --every 3600
+    uv run python examples/04_scheduled_team.py                    # 2 runs, 30 s apart
+    uv run python examples/04_scheduled_team.py --runs 5 --every 3600
 
 Every run, new sales data lands in data/ and the `lead` agent writes that day's report to
 reports/. It delegates to two subagents, each with its own prompt, model and effort:

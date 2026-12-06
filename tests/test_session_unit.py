@@ -153,7 +153,7 @@ async def test_server_session_sets_model_and_uses_basic_auth(tmp_path):
     assert job_params  # resync ran
 
 
-# ---- inject and background (Task 5) ---------------------------------------
+# ---- inject and background -------------------------------------------------
 
 async def test_inject_while_running_steers_without_resume(fake):
     srv, _, session = fake
@@ -223,7 +223,7 @@ async def test_on_background_called_with_job_and_errors_logged(tmp_path):
     assert "background.callback_error" in kinds(other)
 
 
-# ---- permissions, fork, compact (Task 7) ----------------------------------
+# ---- permissions, fork, compact --------------------------------------------
 
 def asked(sid=SID, rid="per_1"):
     return ev("permission.asked", sid, id=rid, action="external_directory", resources=["/etc"])
@@ -315,7 +315,7 @@ async def test_compact_failure_raises(fake):
     assert err.value.error == {"type": "x"}
 
 
-# ---- records a trace needs (tracing Task 1) --------------------------------
+# ---- records a trace needs -------------------------------------------------
 async def test_prompt_writes_run_started_before_turn(fake):
     srv, _, session = fake
     task, mid = await start_prompt(srv, session, "hello")
@@ -382,7 +382,7 @@ async def test_close_writes_closed_once(fake):
     assert len(closed) == 1 and closed[0]["reason"] == "server gone"
 
 
-# ---- final-review fixes (tracing) ------------------------------------------
+# ---- run ids and cancellation -----------------------------------------------
 async def test_ending_records_carry_the_run_id(fake):
     srv, _, session = fake
     task, mid = await start_prompt(srv, session)

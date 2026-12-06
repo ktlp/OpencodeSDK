@@ -1,8 +1,8 @@
 """Steering: an agent works on its own; a supervisor (another agent, or you) corrects it mid-run.
 
-    uv run python examples/03_steering.py                        # supervisor agent steers the root agent
-    uv run python examples/03_steering.py --target subagent      # ... steers a subagent directly
-    uv run python examples/03_steering.py --steerer user         # scripted user message (+ anything you type)
+    uv run python examples/02_steering.py                        # supervisor agent steers the root agent
+    uv run python examples/02_steering.py --target subagent      # ... steers a subagent directly
+    uv run python examples/02_steering.py --steerer user         # scripted user message (+ anything you type)
 
 The worker writes a travel brief, one city per step, with a pause per city. The supervisor knows
 requirements the worker was not told (each section must end with "Best month: <month>"). It

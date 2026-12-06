@@ -10,6 +10,8 @@ import httpx
 
 from .log import SessionLog
 from .model import ModelRef
+from .resilience import Chain, Resilience, classify
+from .state import RUN_ENDS as _RUN_ENDS
 from .state import TreeState, wakes
 from .tracing import TraceBuilder
 from .turn import RunError, Turn
@@ -39,6 +41,18 @@ def new_message_id() -> str:
     return "msg_" + secrets.token_hex(12)
 
 
+def _model_name(data: dict) -> str | None:
+    model = data.get("model") or {}
+    if not model.get("providerID") or not model.get("id"):
+        return None
+    return f"{model['providerID']}/{model['id']}" + (f"#{model['variant']}" if model.get("variant") else "")
+
+
+def _error_text(error: dict | None) -> str:
+    error = error or {}
+    return str(error.get("message") or error.get("type") or "unknown error")[:300]
+
+
 def _client_error(e: BaseException) -> dict:
     if isinstance(e, asyncio.CancelledError):
         return {"type": "client.cancelled"}
@@ -56,12 +70,14 @@ class Session:
         on_permission: PermissionCallback | None = None,
         on_background: BackgroundCallback | None = None,
         auto_continue: "AutoContinue | None" = None,
+        resilience: Resilience | None = None,
     ) -> None:
         self.server = server
         self.id = session_id
         self.on_permission = on_permission
         self.on_background = on_background
         self.auto_continue = auto_continue
+        self.resilience = resilience
         self.tracer = TraceBuilder(session_id, server.tracer) if server.tracer is not None else None
         self.log = SessionLog(server.log_dir / f"{session_id}.jsonl",
                               sink=self.tracer.record if self.tracer is not None else None)
@@ -86,6 +102,16 @@ class Session:
         self._subagent_logs: set[asyncio.Task] = set()  # subagent.turn records being written
         self.subagent_turns: list[dict] = []  # every subagent.turn record of this session, oldest first
         self._children: dict[str, "Session"] = {}  # handles opened with subagent()
+        self._models: dict[str, str] = {}  # session id -> model of its latest step
+        self._parents: dict[str, str] = {}  # subagent session id -> the session that launched it
+        self._agents: dict[str, str] = {}  # subagent session id -> its agent
+        self._activity: dict[str, float] = {}  # session id -> loop time of its latest event
+        self._executing: set[str] = set()  # sessions of the tree with a run in progress
+        self._tools_running: dict[str, set[str]] = {}  # session id -> its tool calls in progress
+        self._stalled = False  # the stall watchdog interrupted the root's run
+        self._stalled_children: set[str] = set()  # subagents it interrupted
+        self._revive_tasks: dict[str, asyncio.Task] = {}  # failed subagent -> its revival
+        self._revive_chains: dict[str, Chain] = {}
         self.interrupt_grace = 2.0  # seconds a waking inbox item may wait after an interrupt before it counts as quiet
         server._sessions.add(self)
         self._unsubscribe = server.bus.subscribe("**", self._on_event)
@@ -107,11 +133,49 @@ class Session:
             return
         self.log.write("event", event=event)
         transitions = self.state.apply(event)
+        self._track_activity(event)
         self._track_outcome(event)
         self._track_requests(event)
         for kind, payload in transitions:
             self._on_transition(kind, payload)
         await self._notify()
+
+    def _track_activity(self, event: dict) -> None:
+        """Models, parents and the root's model-call activity (stall watchdog); subagent failures."""
+        etype = event.get("type")
+        data = event.get("data") or {}
+        sid = data.get("sessionID")
+        if etype == "experimental.job.updated":
+            info = data.get("info") or {}
+            if info.get("childSessionID"):
+                self._parents[info["childSessionID"]] = info.get("sessionID")
+                if info.get("agent"):
+                    self._agents[info["childSessionID"]] = info["agent"]
+            return
+        if not sid:
+            return
+        if etype == "session.step.started" and _model_name(data):
+            self._models[sid] = _model_name(data)
+        self._activity[sid] = asyncio.get_running_loop().time()
+        tools = self._tools_running.setdefault(sid, set())
+        if etype == "session.execution.started":
+            self._executing.add(sid)
+        elif etype in _RUN_ENDS or etype == "session.step.ended":
+            tools.clear()
+        elif etype == "session.tool.called" and data.get("id"):
+            tools.add(data["id"])
+        elif etype in ("session.tool.success", "session.tool.failed"):
+            tools.discard(data.get("id"))
+        elif etype == "session.inbox.enqueued":
+            self._revival_result(data.get("item") or {})
+        if etype in _RUN_ENDS:
+            self._executing.discard(sid)
+        if sid != self.id:
+            if etype == "session.execution.failed":
+                self._subagent_failed(sid, data.get("error") or {"type": "session.failed"})
+            elif etype == "session.execution.interrupted" and sid in self._stalled_children:
+                self._stalled_children.discard(sid)
+                self._subagent_failed(sid, {"type": "client.stalled", "message": "the model call went silent"})
 
     def _track_outcome(self, event: dict) -> None:
         data = event.get("data") or {}
@@ -324,20 +388,32 @@ class Session:
     async def _drive(self, before: set[str], until: Until, *, raise_errors: bool, run_id: str) -> Turn | None:
         """Wait for the run(s) to finish, then build and log the Turn."""
         first_subagent = len(self.subagent_turns)
+        chain: Chain | None = None  # set once the run failed and the resilience policy took over
+        policy = self.resilience
+        watchdog = self._spawn(self._watch_stalls()) if policy and policy.stall_timeout else None
         try:
             while True:
                 done = (lambda: self.state.idle) if until == "tree" else (lambda: self.state.session_idle)
                 await self._wait(lambda: done() or self._outcome in ("failed", "interrupted"))
                 stops = self._stops
+                await self._server_ready()
                 new = [m for m in await self.messages() if m.get("id") not in before]
                 self._outcome_from_history(new)
                 if self._outcome in ("failed", "interrupted"):
                     error = self._run_error or {"type": "session.failed"}
+                    if self._stalled and self._outcome == "interrupted":
+                        error = {"type": "client.stalled", "message": "the model call went silent"}
+                    if policy is not None and (self._outcome == "failed" or self._stalled):
+                        chain = chain or Chain(policy, self._models.get(self.id))
+                        if await self._recover(chain, error, run_id, stops):
+                            continue
                     self.log.write("turn", run_id=run_id, error=error)
                     raise RunError(error)
                 completed = await self._after_success(until, stops)
                 if completed is not None:
                     break
+            if chain is not None and chain.index and chain.models:  # back to the preferred model for later runs
+                await self._set_model(self.id, chain.models[0])
             turn = Turn.from_messages(new, completed=completed)  # history read after the final round
             if self._subagent_logs:  # subagent rounds of this run are logged before the run's turn
                 await asyncio.gather(*list(self._subagent_logs), return_exceptions=True)
@@ -350,6 +426,188 @@ class Session:
             if raise_errors:
                 raise
             return None
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+
+    # ---- resilience ---------------------------------------------------
+    async def _server_ready(self) -> None:
+        """Wait while the server restarts (a no-op when it is up)."""
+        if not self.server.healthy.is_set():
+            await self._wait(lambda: self.server.healthy.is_set())
+
+    async def _set_model(self, session_id: str, model: str) -> None:
+        r = await self.server.http.post(f"/api/session/{session_id}/model",
+                                        json={"model": ModelRef.parse(model).to_json()})
+        r.raise_for_status()
+
+    async def _report_failure(self, record: dict) -> None:
+        callback = self.resilience.on_failure if self.resilience else None
+        if callback is None:
+            return
+        try:
+            result = callback(record)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as e:
+            self.log.write("recover.callback_error", error=repr(e))
+
+    async def _recover(self, chain: Chain, error: dict, run_id: str, stops: int) -> bool:
+        """The run failed: wait, maybe switch model or compact, and continue it. False: give up."""
+        policy = self.resilience
+        if error.get("type") == "server.exited":  # not the model's fault: continue on the same model
+            kind, model, wait = "restart", None, 0.0
+        else:
+            kind = "retry" if error.get("type") == "client.stalled" else classify(error)
+            model = chain.next("retry" if kind == "compact" else kind)
+            if model is False:
+                self.log.write("recover", run_id=run_id, error=error, action="give_up", attempt=chain.failures)
+                return False
+            wait = min(1.0, policy.backoff) if kind == "switch" else policy.delay(chain.failures)
+        record = self.log.write("recover", run_id=run_id, error=error, action=kind, attempt=chain.failures,
+                                model=model or chain.model, wait=wait)
+        await self._report_failure(record)
+        await asyncio.sleep(wait)
+        await self._server_ready()
+        if self._stops != stops or self._fatal is not None:  # the user stopped it meanwhile
+            return False
+        if kind == "compact":
+            try:
+                await self.compact()
+            except Exception as e:
+                self.log.write("recover.compact_failed", error=repr(e))
+        if model:
+            await self._set_model(self.id, model)
+        self._stalled = False
+        self._reset_run()
+        await self._send(policy.message.format(error=_error_text(error)), wake=True)
+        return True
+
+    async def _watch_stalls(self) -> None:
+        """Interrupt runs (root or subagent) whose model call has been silent for stall_timeout.
+
+        A step starts only once the provider answers, so a hung request shows as a running session
+        with no tool call in progress; tool calls themselves may take as long as they need.
+        """
+        limit = self.resilience.stall_timeout
+        loop = asyncio.get_running_loop()
+        while True:
+            await asyncio.sleep(min(5.0, limit / 4))
+            now = loop.time()
+            for sid in list(self._executing):
+                silent = now - self._activity.get(sid, now)
+                if self._tools_running.get(sid) or silent <= limit:
+                    continue
+                if sid == self.id and self.state.running and not self._stalled:
+                    self._stalled = True
+                    self.log.write("stall", session=sid, silent_seconds=round(silent, 1))
+                    try:
+                        await self._interrupt(cancel_background=False)
+                    except Exception as e:
+                        self.log.write("interrupt.failed", error=repr(e))
+                elif sid != self.id and sid not in self._stalled_children and self.resilience.subagents:
+                    self._stalled_children.add(sid)
+                    self.log.write("stall", session=sid, silent_seconds=round(silent, 1))
+                    try:
+                        r = await self.server.http.post(f"/api/session/{sid}/interrupt")
+                        r.raise_for_status()
+                    except httpx.HTTPError as e:
+                        self._stalled_children.discard(sid)
+                        self.log.write("interrupt.failed", session=sid, error=repr(e))
+
+    def _subagent_failed(self, sid: str, error: dict) -> None:
+        policy = self.resilience
+        if policy is None or not policy.subagents or sid not in self.state.sessions:
+            return
+        task = self._revive_tasks.get(sid)
+        if task is not None and not task.done():
+            return
+        chain = self._revive_chains.setdefault(sid, Chain(policy, self._models.get(sid)))
+        self.state.revivals.add(sid)  # the tree stays busy until the revived subagent reports
+        self._revive_tasks[sid] = self._spawn(self._revive(sid, chain, error))
+
+    async def _revive(self, sid: str, chain: Chain, error: dict) -> None:
+        """Continue a failed subagent (on a fallback model if needed); its parent gets the result."""
+        agent = self._agents.get(sid)
+        if error.get("type") == "server.exited":  # not the model's fault: same model, at once
+            kind, model, wait = "restart", None, 0.0
+        else:
+            kind = "retry" if error.get("type") == "client.stalled" else classify(error)
+            model = chain.next("retry" if kind == "compact" else kind)
+            if model is False:
+                self.log.write("recover", subagent=sid, agent=agent, error=error, action="give_up")
+                self.state.revivals.discard(sid)
+                await self._notify()
+                return
+            wait = min(1.0, self.resilience.backoff) if kind == "switch" else self.resilience.delay(chain.failures)
+        record = self.log.write("recover", subagent=sid, agent=agent, error=error, action=kind,
+                                attempt=chain.failures, model=model or chain.model, wait=wait)
+        await self._report_failure(record)
+        try:
+            parent_id = self._parents.get(sid) or self.id
+            parent = self if parent_id == self.id else await self.subagent(parent_id)
+            await asyncio.sleep(wait)
+            await self._server_ready()
+            await parent.inject(f"Note: the {agent or 'subagent'} subagent ({sid}) was interrupted by an error "
+                                f"({_error_text(error)}). It is being continued automatically and will report back; "
+                                "do not relaunch it.")
+            if model:
+                await self._set_model(sid, model)
+            child = await self.subagent(sid)
+            await child.inject(self.resilience.message.format(error=_error_text(error)), wake=True)
+        except Exception as e:
+            self.log.write("recover.failed", subagent=sid, error=repr(e))
+            self.state.revivals.discard(sid)
+            await self._notify()
+
+    def _revival_result(self, item: dict) -> None:
+        """A revived subagent reported back: the tree no longer waits for it."""
+        payload = item.get("payload") or {}
+        meta = payload.get("metadata") or item.get("metadata") or {}
+        child = meta.get("childID")
+        if child in self.state.revivals and meta.get("state") in ("completed", "cancelled"):
+            self.state.revivals.discard(child)
+            chain = self._revive_chains.get(child)
+            if chain is not None:
+                chain.succeeded()
+            job = {"kind": "subagent", "id": child, "childSessionID": child, "agent": self._agents.get(child),
+                   "status": meta.get("state"), "description": payload.get("description")}
+            task = self._spawn(self._log_subagent(job))
+            self._subagent_logs.add(task)
+            task.add_done_callback(self._subagent_logs.discard)
+
+    async def _server_lost(self, code: int | None) -> None:
+        """opencode serve exited and is being restarted: every run in progress in the tree is lost.
+
+        The restarted server still lists the subagent jobs that were running as running, forever;
+        they are dropped here and ignored from now on. With a Resilience policy their subagents are
+        revived; the root's run fails (and is continued by the policy) only if the root was running.
+        """
+        state = self.state
+        if state.idle and self._outcome is None:
+            return
+        error = {"type": "server.exited", "message": f"opencode serve exited with code {code}"}
+        self.log.write("server.exited", code=code, jobs=sorted(state.jobs), revivals=sorted(state.revivals))
+        lost = [j["childSessionID"] for j in state.jobs.values() if j.get("kind") == "subagent" and j.get("childSessionID")]
+        lost += list(state.revivals)
+        state.orphans |= set(state.jobs)
+        state.jobs.clear()
+        self._executing.clear()
+        self._tools_running.clear()
+        self._stalled_children.clear()
+        revive = self.resilience is not None and self.resilience.subagents
+        if state.running or state.pending or (lost and not revive):
+            state.running = False
+            self._outcome = "failed"
+            self._run_error = error
+        for child in dict.fromkeys(lost):
+            task = self._revive_tasks.pop(child, None)
+            if task is not None:
+                task.cancel()
+            state.revivals.discard(child)
+            if revive:
+                self._subagent_failed(child, error)
+        await self._notify()
 
     def _outcome_from_history(self, new: list[dict]) -> None:
         """The latest `idle` message records how the last run ended, even if its event was missed."""
@@ -545,6 +803,18 @@ class Session:
         if self._fatal is not None:
             raise self._fatal
         self._stops += 1
+        for sid in list(self.state.revivals):  # stop reviving failed subagents too
+            task = self._revive_tasks.get(sid)
+            if task is not None:
+                task.cancel()
+            self.state.revivals.discard(sid)
+            try:
+                await self.server.http.post(f"/api/session/{sid}/interrupt")
+            except httpx.HTTPError:
+                pass
+        return await self._interrupt(cancel_background=cancel_background, timeout=timeout)
+
+    async def _interrupt(self, *, cancel_background: bool = True, timeout: float | None = 30) -> bool:
         state = self.state
         jobs = lambda: [j for j in state.jobs if cancel_background]  # noqa: E731
         if not state.running and not state.pending and not jobs():
@@ -651,7 +921,8 @@ class Session:
         r = await self.server.http.post(f"/api/session/{self.id}/fork", json={"before": before} if before else {})
         r.raise_for_status()
         child = Session(self.server, r.json()["data"]["id"], on_permission=self.on_permission,
-                        on_background=self.on_background, auto_continue=self.auto_continue)
+                        on_background=self.on_background, auto_continue=self.auto_continue,
+                        resilience=self.resilience)
         await child.resync()
         for s in (self, child):
             s.log.write("fork", parent=self.id, child=child.id, before=before)

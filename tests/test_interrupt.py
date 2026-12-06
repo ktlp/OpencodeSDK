@@ -83,7 +83,7 @@ async def test_interrupt_cancels_background_jobs_and_the_run_their_results_start
     stop = asyncio.create_task(session.interrupt())
     await until(lambda: srv.posts(cancel_path()))
     assert srv.posts(INTERRUPT) == []  # the root was not running
-    # live order (2.4.2): the job is reported cancelled first, the result reaches the parent after
+    # OpenCode's order: the job is reported cancelled first, the result reaches the parent after
     await feed(session, job("cancelled"))
     await asyncio.sleep(0.05)
     assert not stop.done()  # the parent is about to wake: not usable yet
@@ -178,7 +178,7 @@ async def test_prompt_interrupt_on_timeout_leaves_session_usable(fake):
     assert session.idle
 
 
-# ---- review fixes ------------------------------------------------------------
+# ---- edge cases ---------------------------------------------------------------
 async def test_interrupt_in_the_idle_window_stops_auto_continue(tmp_path):
     release = asyncio.Event()
 
