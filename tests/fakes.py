@@ -23,6 +23,7 @@ class FakeServer:
         self.fail_gets: set[str] = set()  # GET paths answered with 500
         self.raise_posts: dict[str, list[Exception]] = {}  # POST path -> exceptions raised in turn
         self.messages: list[dict] = []  # newest first, like the server
+        self.session_messages: dict[str, list[dict]] = {}  # session id -> its messages (else `messages`)
         self.page_size: int | None = None  # set to paginate GET /message
         self.active: dict = {}
         self.jobs: list[dict] = []
@@ -48,7 +49,7 @@ class FakeServer:
         if method == "POST" and path in self.fail_posts:
             return httpx.Response(500, json={"error": "boom"})
         if method == "POST" and path == "/api/session":
-            return httpx.Response(200, json={"data": {"id": SID}})
+            return httpx.Response(200, json={"data": {"id": SID, **({"agent": body["agent"]} if body and body.get("agent") else {})}})
         if method == "POST" and path.endswith("/model"):
             return httpx.Response(204)
         if method == "POST" and path.endswith("/prompt"):
@@ -72,6 +73,9 @@ class FakeServer:
         return httpx.Response(200, json={"data": {}})
 
     def _messages_page(self, request: httpx.Request) -> httpx.Response:
+        sid = request.url.path.split("/")[3]
+        if sid in self.session_messages:
+            return httpx.Response(200, json={"data": self.session_messages[sid], "cursor": {}})
         if self.page_size is None:
             return httpx.Response(200, json={"data": self.messages, "cursor": {}})
         start = int(request.url.params.get("cursor") or 0)

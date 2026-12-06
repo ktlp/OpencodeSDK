@@ -82,6 +82,10 @@ class Session:
         self._resume_expected = 0  # interrupt?resume=true requests whose interruption is not an outcome
         self._stops = 0  # interrupt() calls: an auto-continue round must not follow a stop
         self._results_seen = 0  # background results enqueued in the root (a cancelled subagent sends one)
+        self._subagent_seen: dict[str, set[str]] = {}  # child session id -> assistant message ids logged
+        self._subagent_logs: set[asyncio.Task] = set()  # subagent.turn records being written
+        self.subagent_turns: list[dict] = []  # every subagent.turn record of this session, oldest first
+        self._children: dict[str, "Session"] = {}  # handles opened with subagent()
         self.interrupt_grace = 2.0  # seconds a waking inbox item may wait after an interrupt before it counts as quiet
         server._sessions.add(self)
         self._unsubscribe = server.bus.subscribe("**", self._on_event)
@@ -189,6 +193,32 @@ class Session:
                 self._spawn(self._call_background(payload))
         elif kind == "job.ended":
             self.log.write("background.ended", job=payload)
+            if payload.get("kind") == "subagent" and payload.get("childSessionID"):
+                task = self._spawn(self._log_subagent(payload))
+                self._subagent_logs.add(task)
+                task.add_done_callback(self._subagent_logs.discard)
+
+    async def _log_subagent(self, job: dict) -> None:
+        """Log what a subagent did in the round that just ended (text, thinking, tools, tokens).
+
+        A subagent can be sent several rounds (follow-ups); each record covers only the assistant
+        messages not logged before, so rounds do not repeat each other.
+        """
+        child = job["childSessionID"]
+        seen = self._subagent_seen.setdefault(child, set())
+        base = {"job_id": job.get("id"), "child": child, "agent": job.get("agent"),
+                "description": job.get("description"), "status": job.get("status")}
+        try:
+            new = [m for m in await self._messages(child) if m.get("type") == "assistant" and m.get("id") not in seen]
+        except Exception as e:
+            self.log.write("subagent.turn", **base, error=_client_error(e))
+            return
+        seen.update(m.get("id") for m in new)
+        turn = Turn.from_messages(new).to_record()
+        turn.pop("messages", None)
+        turn.pop("completed", None)
+        record = self.log.write("subagent.turn", **base, **turn)
+        self.subagent_turns.append(record)
 
     async def _call_background(self, job: dict) -> None:
         try:
@@ -293,6 +323,7 @@ class Session:
 
     async def _drive(self, before: set[str], until: Until, *, raise_errors: bool, run_id: str) -> Turn | None:
         """Wait for the run(s) to finish, then build and log the Turn."""
+        first_subagent = len(self.subagent_turns)
         try:
             while True:
                 done = (lambda: self.state.idle) if until == "tree" else (lambda: self.state.session_idle)
@@ -308,6 +339,9 @@ class Session:
                 if completed is not None:
                     break
             turn = Turn.from_messages(new, completed=completed)  # history read after the final round
+            if self._subagent_logs:  # subagent rounds of this run are logged before the run's turn
+                await asyncio.gather(*list(self._subagent_logs), return_exceptions=True)
+            turn.subagents = self.subagent_turns[first_subagent:]
             self.log.write("turn", run_id=run_id, **turn.to_record())
             return turn
         except Exception as e:
@@ -359,10 +393,13 @@ class Session:
     # ---- API ----------------------------------------------------------
     async def messages(self) -> list[dict]:
         """All messages, newest first."""
+        return await self._messages(self.id)
+
+    async def _messages(self, session_id: str) -> list[dict]:
         out: list[dict] = []
         params: dict = {"order": "desc", "limit": str(self._page_size)}
         while True:
-            r = await self.server.http.get(f"/api/session/{self.id}/message", params=params)
+            r = await self.server.http.get(f"/api/session/{session_id}/message", params=params)
             r.raise_for_status()
             body = r.json()
             page = body.get("data") or []
@@ -589,6 +626,21 @@ class Session:
         """Running background jobs of this session tree (subagents, shells, ...)."""
         return list(self.state.jobs.values())
 
+    async def subagent(self, job_or_session_id: "dict | str") -> "Session":
+        """A Session for one of this tree's subagents (a background job dict or its child session id).
+
+        Use it to steer the subagent directly: `await (await session.subagent(job)).inject(text)`.
+        The handle has its own log, <log_dir>/<child id>.jsonl; this session's log keeps recording
+        the subagent's events as well.
+        """
+        child = job_or_session_id.get("childSessionID") if isinstance(job_or_session_id, dict) else job_or_session_id
+        if not child or child not in self.state.sessions or child == self.id:
+            raise ValueError(f"{child!r} is not a subagent of session {self.id}")
+        handle = self._children.get(child)
+        if handle is None or handle._fatal is not None:
+            handle = self._children[child] = await self.server.session(child)
+        return handle
+
     def _require_idle(self, action: str) -> None:
         if not self.state.idle:
             raise SessionBusyError(f"cannot {action} session {self.id} while it is busy")
@@ -630,6 +682,8 @@ class Session:
         self._unsubscribe()
         self._remove_on_connect()
         self.server._sessions.discard(self)
+        for child in self._children.values():
+            child.close()
         for task in list(self._tasks):
             task.cancel()
         if self._fatal is None:

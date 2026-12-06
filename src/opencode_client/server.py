@@ -143,20 +143,30 @@ class OpencodeServer:
         self,
         session_id: str | None = None,
         *,
+        agent: str | None = None,
+        model: "str | ModelRef | None" = None,
         on_permission: "PermissionCallback | None" = None,
         on_background: "BackgroundCallback | None" = None,
         auto_continue: "AutoContinue | None" = None,
     ) -> "Session":
-        """Open an existing session, or create a new one (with the server's model) when session_id is None."""
+        """Open an existing session, or create a new one when session_id is None.
+
+        A new session runs `agent` (an agent id from opencode.json, see `opencode_client.agents`;
+        default: opencode's `build` agent) with `model`. Without `model`, an agent session uses the
+        agent's own model, and an agent-less one the server's default model.
+        """
         from .session import Session
 
         if session_id is None:
-            r = await self.http.post("/api/session", json={})
+            r = await self.http.post("/api/session", json={"agent": agent} if agent else {})
             r.raise_for_status()
             session_id = r.json()["data"]["id"]
-            if self.model is not None:
-                r = await self.http.post(f"/api/session/{session_id}/model", json={"model": self.model.to_json()})
+            chosen = ModelRef.parse(model) if model else (None if agent else self.model)
+            if chosen is not None:
+                r = await self.http.post(f"/api/session/{session_id}/model", json={"model": chosen.to_json()})
                 r.raise_for_status()
+        elif agent or model:
+            raise ValueError("agent and model apply to new sessions only")
         session = Session(self, session_id, on_permission=on_permission, on_background=on_background,
                           auto_continue=auto_continue)
         await session.resync()

@@ -1,6 +1,6 @@
 """A long agent run (several minutes) to watch live in MLflow.
 
-    MLFLOW_TRACKING_URI=http://localhost:5000 uv run python examples/live_trace_demo.py
+    MLFLOW_TRACKING_URI=http://localhost:5000 uv run python examples/06_mlflow_live_trace.py
 
 One prompt coordinates a small build in a fresh temp directory and exercises everything the
 tracer records:
@@ -13,6 +13,7 @@ tracer records:
 - a fork and a compaction afterwards, each its own trace.
 
 Open the printed experiment link and refresh: the run's trace is IN_PROGRESS while it works.
+Start MLflow first: `docker compose -f infra/mlflow/docker-compose.yml up -d` (see README).
 """
 import asyncio
 import json
@@ -23,7 +24,7 @@ from pathlib import Path
 
 from opencode_client import AutoContinue, FileExists, MlflowTracer, OpencodeServer
 
-MODEL = os.environ.get("OPENCODE_MODEL", "openai/gpt-6.2-astra-fast")
+MODEL = os.environ.get("OPENCODE_MODEL", "opencode-go/glm-5.4#low")
 URI = os.environ.get("MLFLOW_TRACKING_URI", "http://localhost:5000")
 
 TASK = """You are coordinating a small build in this directory. Work like this:

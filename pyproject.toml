@@ -1,7 +1,7 @@
 [project]
 name = "opencode-client"
 version = "0.1.0"
-description = "Async Python client for an opencode server: prompt, log, inject, fork, compact."
+description = "Async Python client for OpenCode 2 agents: prompt, steer, subagent teams with permissions, thinking logs, tracing."
 requires-python = ">=3.12"
 dependencies = ["httpx>=0.27"]
 

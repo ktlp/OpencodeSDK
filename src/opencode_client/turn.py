@@ -28,6 +28,7 @@ class Turn:
     cost: float
     completed: bool = True
     messages: list[dict] = field(repr=False, default_factory=list)
+    subagents: list[dict] = field(repr=False, default_factory=list)  # subagent.turn records of this run
 
     @classmethod
     def from_messages(cls, messages: list[dict], *, completed: bool = True) -> "Turn":
@@ -61,4 +62,6 @@ class Turn:
         )
 
     def to_record(self) -> dict:
-        return asdict(self)
+        record = asdict(self)
+        record.pop("subagents")  # each one is its own subagent.turn record
+        return record
